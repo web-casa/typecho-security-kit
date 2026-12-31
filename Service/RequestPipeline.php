@@ -304,6 +304,9 @@ final class RequestPipeline
                 );
             }
 
+            // Proactively upgrade legacy v1 TOTP secrets to persistent v2 key while config.inc.php is intact.
+            TotpService::migrateLegacySecrets();
+
             if ((string) ($cfg['securityHeaders'] ?? '1') === '1') {
                 HardeningService::emitSecurityHeaders();
             }

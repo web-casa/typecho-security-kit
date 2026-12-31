@@ -26,6 +26,14 @@ final class TotpService
     private const DIGITS = 6;
     private const DEVICE_TTL = 2592000; // 30 days
 
+    /** @var bool */
+    private static bool $migrationAttempted = false;
+
+    public static function resetMigrationFlag(): void
+    {
+        self::$migrationAttempted = false;
+    }
+
     public static function isCryptoAvailable(): bool
     {
         if (!function_exists('openssl_encrypt') || !function_exists('openssl_decrypt')) {
@@ -246,6 +254,184 @@ final class TotpService
                 ->where('category = ?', 'totp_recovery')
                 ->where('owner_uid = ?', $uid)
         );
+        $codes = self::insertNewRecoveryCodes($uid, $dbInstance, $options, $now);
+
+        return [
+            'ok' => true,
+            'recoveryCodes' => $codes,
+            'message' => '两步验证已开启，请妥善保存以下 8 个一次性恢复码。'
+        ];
+    }
+
+    /**
+     * Generates a fresh batch of 8 v2 recovery codes without unbinding TOTP.
+     * Revokes existing trusted devices for safety.
+     *
+     * @return array{ok: bool, recoveryCodes: array<int, string>, message: string}
+     */
+    public static function regenerateRecoveryCodes(int $uid, ?Db $db = null, ?Options $options = null): array
+    {
+        if (!self::isEnabledForUser($uid, $db)) {
+            return ['ok' => false, 'recoveryCodes' => [], 'message' => '当前账号尚未启用两步验证。'];
+        }
+        $dbInstance = $db ?? Db::get();
+        $dbInstance->query(
+            $dbInstance
+                ->delete('table.securitykit_states')
+                ->where('category = ?', 'totp_recovery')
+                ->where('owner_uid = ?', $uid)
+        );
+        $codes = self::insertNewRecoveryCodes($uid, $dbInstance, $options, time());
+        self::revokeAllDevices($uid, $dbInstance);
+
+        return [
+            'ok' => true,
+            'recoveryCodes' => $codes,
+            'message' => '已重新生成 8 个持久化 v2 恢复码（旧恢复码与信任设备已全部失效）。'
+        ];
+    }
+
+    /**
+     * Returns true if the given user still has legacy v1.0.0 recovery codes tied to config.inc.php hash.
+     */
+    public static function hasLegacyRecoveryCodes(int $uid, ?Db $db = null): bool
+    {
+        if ($uid <= 0) {
+            return false;
+        }
+        try {
+            $dbInstance = $db ?? Db::get();
+            $row = $dbInstance->fetchRow(
+                $dbInstance
+                    ->select('state_key')
+                    ->from('table.securitykit_states')
+                    ->where('category = ?', 'totp_recovery')
+                    ->where('owner_uid = ?', $uid)
+                    ->where('payload = ?', 'unused')
+                    ->limit(1)
+            );
+
+            return is_array($row);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Counts remaining legacy v1 TOTP secrets (missing v2: prefix) and users holding legacy recovery codes.
+     *
+     * @return array{legacySecrets: int, legacyRecoveryUsers: int}
+     */
+    public static function countLegacySecretsOrCodes(?Db $db = null): array
+    {
+        $legacySecrets = 0;
+        $legacyRecoveryUsers = 0;
+        try {
+            $dbInstance = $db ?? Db::get();
+            $secretRows = $dbInstance->fetchAll(
+                $dbInstance
+                    ->select('payload')
+                    ->from('table.securitykit_states')
+                    ->where('category = ?', 'totp_cfg')
+                    ->limit(200)
+            );
+            foreach ($secretRows as $row) {
+                $payload = (string) ($row['payload'] ?? '');
+                if ($payload !== '' && !Support::startsWith($payload, 'v2:')) {
+                    $legacySecrets++;
+                }
+            }
+
+            $rcRows = $dbInstance->fetchAll(
+                $dbInstance
+                    ->select('owner_uid')
+                    ->from('table.securitykit_states')
+                    ->where('category = ?', 'totp_recovery')
+                    ->where('payload = ?', 'unused')
+                    ->limit(500)
+            );
+            $uids = [];
+            foreach ($rcRows as $row) {
+                $uids[(int) ($row['owner_uid'] ?? 0)] = true;
+            }
+            $legacyRecoveryUsers = count($uids);
+        } catch (\Throwable $e) {
+            return ['legacySecrets' => 0, 'legacyRecoveryUsers' => 0];
+        }
+
+        return ['legacySecrets' => $legacySecrets, 'legacyRecoveryUsers' => $legacyRecoveryUsers];
+    }
+
+    /**
+     * Proactively re-encrypts any legacy v1 TOTP secrets (missing v2: prefix) into persistent v2
+     * format while the original config.inc.php is still intact. Safe to run once per admin request.
+     */
+    public static function migrateLegacySecrets(?Db $db = null, ?Options $options = null): int
+    {
+        if ($db === null && self::$migrationAttempted) {
+            return 0;
+        }
+        if ($db === null) {
+            self::$migrationAttempted = true;
+        }
+        if (!self::isCryptoAvailable()) {
+            return 0;
+        }
+
+        $migrated = 0;
+        $unreadable = 0;
+        try {
+            $dbInstance = $db ?? Db::get();
+            $rows = $dbInstance->fetchAll(
+                $dbInstance
+                    ->select('state_key', 'payload')
+                    ->from('table.securitykit_states')
+                    ->where('category = ?', 'totp_cfg')
+                    ->limit(100)
+            );
+            foreach ($rows as $row) {
+                $stateKey = (string) ($row['state_key'] ?? '');
+                $payload = (string) ($row['payload'] ?? '');
+                if ($stateKey === '' || $payload === '' || Support::startsWith($payload, 'v2:')) {
+                    continue;
+                }
+                $usedLegacy = false;
+                $secret = self::decryptSecret($payload, $options, $usedLegacy);
+                if ($secret === '') {
+                    $unreadable++;
+                    continue;
+                }
+                $reEncrypted = self::encryptSecret($secret, $options);
+                if ($reEncrypted === '' || !Support::startsWith($reEncrypted, 'v2:')) {
+                    continue;
+                }
+                $dbInstance->query(
+                    $dbInstance
+                        ->update('table.securitykit_states')
+                        ->rows(['payload' => $reEncrypted])
+                        ->where('state_key = ?', $stateKey)
+                        ->where('category = ?', 'totp_cfg')
+                );
+                $migrated++;
+            }
+            if ($unreadable > 0) {
+                Support::recordDegradation(
+                    'totp_v1_migrate',
+                    '存在无法用当前密钥环解密的旧版 2FA 密钥（共 ' . $unreadable . ' 项）'
+                );
+            }
+        } catch (\Throwable $e) {
+            Support::recordDegradation('totp_v1_migrate', $e->getMessage());
+        }
+
+        return $migrated;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private static function insertNewRecoveryCodes(int $uid, Db $dbInstance, ?Options $options, int $now): array
+    {
         $codes = [];
         $macKey = Support::deriveKey('totp_recovery', $options);
         for ($i = 0; $i < 8; $i++) {
@@ -260,17 +446,13 @@ final class TotpService
                     'category' => 'totp_recovery',
                     'owner_uid' => $uid,
                     'step_counter' => 0,
-                    'payload' => 'unused',
+                    'payload' => 'unused:v2',
                     'expires_at' => 0,
                     'created_at' => $now
                 ]));
         }
 
-        return [
-            'ok' => true,
-            'recoveryCodes' => $codes,
-            'message' => '两步验证已开启，请妥善保存以下 8 个一次性恢复码。'
-        ];
+        return $codes;
     }
 
     public static function disableForUser(int $uid, ?Db $db = null): void

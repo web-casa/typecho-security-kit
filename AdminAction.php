@@ -8,6 +8,7 @@ use Typecho\Common;
 use TypechoPlugin\SecurityKit\Service\AlertNotifier;
 use TypechoPlugin\SecurityKit\Service\AuditLogger;
 use TypechoPlugin\SecurityKit\Service\ConfigManager;
+use TypechoPlugin\SecurityKit\Service\ConsoleQueryService;
 use TypechoPlugin\SecurityKit\Service\DiagnosticsService;
 use TypechoPlugin\SecurityKit\Service\IntegrityScanner;
 use TypechoPlugin\SecurityKit\Service\IpListService;
@@ -82,6 +83,9 @@ final class AdminAction extends Base implements ActionInterface
                 break;
             case 'totp_revoke_device':
                 $this->handleRevokeSingleDevice();
+                break;
+            case 'totp_regen_recovery':
+                $this->handleTotpRegenRecovery();
                 break;
             case 'self_heal':
                 $this->handleSelfHeal();
@@ -550,6 +554,48 @@ final class AdminAction extends Base implements ActionInterface
         $this->redirectPanel('overview', '设备记录无效或已过期。', 'error');
     }
 
+    private function handleTotpRegenRecovery(): void
+    {
+        $cfg = ConfigManager::load($this->options);
+        $uid = (int) $this->user->uid;
+        $res = TotpService::regenerateRecoveryCodes($uid, $this->db, $this->options);
+        if ($res['ok']) {
+            $key = 'totp_show_rc:' . $uid;
+            $this->db->query($this->db->delete('table.securitykit_states')->where('state_key = ?', $key));
+            $this->db->query($this->db
+                ->insert('table.securitykit_states')
+                ->rows([
+                    'state_key' => $key,
+                    'category' => 'totp_once',
+                    'owner_uid' => $uid,
+                    'step_counter' => 0,
+                    'payload' => Support::jsonEncode($res['recoveryCodes']),
+                    'expires_at' => time() + 180,
+                    'created_at' => time()
+                ]));
+            Support::deleteCookie(
+                Support::COOKIE_TRUSTED_DEVICE,
+                Support::cookiePath($this->options, $this->db),
+                Support::isHttps(null, $cfg)
+            );
+            AuditLogger::log(
+                'audit',
+                'info',
+                'logged',
+                '管理员重新生成了 8 个持久化 v2 恢复码',
+                IpResolver::resolve($cfg)['ip'],
+                'TOTP-REGEN-RC',
+                'POST',
+                '',
+                (string) $this->user->name,
+                [],
+                $cfg,
+                $this->db
+            );
+        }
+        $this->redirectPanel('overview', $res['message'], $res['ok'] ? 'success' : 'error');
+    }
+
     private function handleSelfHeal(): void
     {
         $cfg = ConfigManager::load($this->options);
@@ -576,47 +622,14 @@ final class AdminAction extends Base implements ActionInterface
         $format = strtolower(Support::trim((string) ($this->request->get('format') ?? 'json'))) === 'csv'
             ? 'csv'
             : 'json';
-        $q = Support::trim((string) ($this->request->get('q') ?? ''));
-        $category = Support::trim((string) ($this->request->get('category') ?? ''));
-        $severity = Support::trim((string) ($this->request->get('severity') ?? ''));
-        $actionTaken = Support::trim((string) ($this->request->get('action_taken') ?? ''));
-        $dateFrom = Support::trim((string) ($this->request->get('date_from') ?? ''));
-        $dateTo = Support::trim((string) ($this->request->get('date_to') ?? ''));
-
-        $query = $this->db->select()->from('table.securitykit_events');
-        if ($category !== '' && in_array($category, ['waf', 'login', 'spam', 'xmlrpc', 'upload', 'audit'], true)) {
-            $query->where('category = ?', $category);
-        }
-        if ($severity !== '' && in_array($severity, ['info', 'warning', 'critical'], true)) {
-            $query->where('severity = ?', $severity);
-        }
-        if ($actionTaken !== '' && in_array($actionTaken, ['blocked', 'observed', 'moderated', 'logged'], true)) {
-            $query->where('action_taken = ?', $actionTaken);
-        }
-        if ($dateFrom !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom) === 1) {
-            $fromTs = strtotime($dateFrom . ' 00:00:00 UTC');
-            if (is_int($fromTs)) {
-                $query->where('created_at >= ?', $fromTs);
-            }
-        }
-        if ($dateTo !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo) === 1) {
-            $toTs = strtotime($dateTo . ' 23:59:59 UTC');
-            if (is_int($toTs)) {
-                $query->where('created_at <= ?', $toTs);
-            }
-        }
-        if ($q !== '') {
-            $like = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $q) . '%';
-            $query->where(
-                '(summary LIKE ? ESCAPE \'!\' OR ip LIKE ? ESCAPE \'!\' OR target_account LIKE ? ESCAPE \'!\' OR rule_id LIKE ? ESCAPE \'!\')',
-                $like,
-                $like,
-                $like,
-                $like
-            );
-        }
-
-        $rows = $this->db->fetchAll($query->order('id', \Typecho\Db::SORT_DESC)->limit(5000));
+        $rows = ConsoleQueryService::queryExportEvents($this->db, [
+            'q' => (string) ($this->request->get('q') ?? ''),
+            'category' => (string) ($this->request->get('category') ?? ''),
+            'severity' => (string) ($this->request->get('severity') ?? ''),
+            'action_taken' => (string) ($this->request->get('action_taken') ?? ''),
+            'date_from' => (string) ($this->request->get('date_from') ?? ''),
+            'date_to' => (string) ($this->request->get('date_to') ?? '')
+        ]);
         if ($format === 'csv') {
             $lines = ['time_utc,category,severity,action,rule_id,ip,account,method,uri,summary'];
             foreach ($rows as $r) {
@@ -651,18 +664,11 @@ final class AdminAction extends Base implements ActionInterface
         $format = strtolower(Support::trim((string) ($this->request->get('format') ?? 'json'))) === 'csv'
             ? 'csv'
             : 'json';
-        $listType = Support::trim((string) ($this->request->get('list_type') ?? ''));
-        $q = Support::trim((string) ($this->request->get('q') ?? ''));
-
-        $query = $this->db->select()->from('table.securitykit_bans');
-        if ($listType === 'block' || $listType === 'allow') {
-            $query->where('list_type = ?', $listType);
-        }
-        if ($q !== '') {
-            $like = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $q) . '%';
-            $query->where('(ip_cidr LIKE ? ESCAPE \'!\' OR reason LIKE ? ESCAPE \'!\')', $like, $like);
-        }
-        $rows = $this->db->fetchAll($query->order('id', \Typecho\Db::SORT_DESC)->limit(IpListService::MAX_ENTRIES));
+        $rows = ConsoleQueryService::queryExportBans(
+            $this->db,
+            (string) ($this->request->get('list_type') ?? ''),
+            (string) ($this->request->get('q') ?? '')
+        );
         if ($format === 'csv') {
             $lines = ['id,ip_cidr,list_type,source,hit_count,reason,expires_at_utc,created_at_utc'];
             foreach ($rows as $r) {

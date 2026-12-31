@@ -19,7 +19,7 @@ final class Support
 {
     public const WHITESPACE = " \f\n\r\t\v\x00";
     public const PLUGIN_NAME = 'SecurityKit';
-    public const PLUGIN_VERSION = '1.1.0';
+    public const PLUGIN_VERSION = '1.1.1';
     public const PHP_GUARD_PREFIX = "<?php http_response_code(403); exit; ?>\n";
     public const COOKIE_GATE = '__sk_gate';
     public const COOKIE_PENDING_2FA = '__sk_2fa';

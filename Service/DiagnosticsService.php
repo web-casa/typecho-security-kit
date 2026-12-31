@@ -78,6 +78,37 @@ final class DiagnosticsService
             'detail' => $keyLabelMap[$ring['source']] ?? $ring['source']
         ];
 
+        // 3b. Legacy v1.0.0 TOTP secret / recovery code migration state
+        $legacyStats = TotpService::countLegacySecretsOrCodes($db);
+        if ($legacyStats['legacySecrets'] > 0) {
+            $items[] = [
+                'key' => 'totp_migration',
+                'label' => '旧版 2FA 密钥迁移',
+                'status' => 'error',
+                'detail' =>
+                    '检测到 '
+                        . $legacyStats['legacySecrets']
+                        . ' 个旧版 TOTP 密钥尚未迁至 v2（可能因提前修改了 config.inc.php 导致解密失败，请核对或通过物理文件重置）'
+            ];
+        } elseif ($legacyStats['legacyRecoveryUsers'] > 0) {
+            $items[] = [
+                'key' => 'totp_migration',
+                'label' => '旧版 2FA 恢复码升级',
+                'status' => 'warn',
+                'detail' =>
+                    '检测到 '
+                        . $legacyStats['legacyRecoveryUsers']
+                        . ' 个账号仍在使用 v1.0.0 恢复码（依赖 config.inc.php 摘要），建议前往「安全概览与 2FA」点击重新生成恢复码'
+            ];
+        } else {
+            $items[] = [
+                'key' => 'totp_migration',
+                'label' => '2FA 密钥与恢复码版本',
+                'status' => 'ok',
+                'detail' => '已全部采用持久化 v2 格式（修改 config.inc.php 不受影响）'
+            ];
+        }
+
         // 4. Prepend (.user.ini) & snapshot TTL
         $prependInfo = PrependManager::inspect();
         $snapMeta = ConfigManager::getSnapshotMeta($customDir);
@@ -265,6 +296,7 @@ final class DiagnosticsService
     {
         $customDir = (string) ($cfg['customPrivateDir'] ?? '');
         $pDir = Support::persistentPrivateDir('', $customDir);
+        TotpService::migrateLegacySecrets($db);
         IpListService::invalidateAndSync($cfg, $db);
         AuditLogger::prune(
             max(1, (int) ($cfg['logRetentionDays'] ?? 30)),

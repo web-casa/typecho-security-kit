@@ -7,6 +7,7 @@ use Typecho\Db;
 use TypechoPlugin\SecurityKit\Plugin;
 use TypechoPlugin\SecurityKit\Service\AuditLogger;
 use TypechoPlugin\SecurityKit\Service\ConfigManager;
+use TypechoPlugin\SecurityKit\Service\ConsoleQueryService;
 use TypechoPlugin\SecurityKit\Service\DiagnosticsService;
 use TypechoPlugin\SecurityKit\Service\IntegrityScanner;
 use TypechoPlugin\SecurityKit\Service\IpListService;
@@ -70,6 +71,7 @@ if (is_array($rcRow) && isset($rcRow['payload']) && is_string($rcRow['payload'])
 }
 
 $totpEnabled = TotpService::isEnabledForUser((int) $user->uid, $db);
+$hasLegacyRc = $totpEnabled && TotpService::hasLegacyRecoveryCodes((int) $user->uid, $db);
 $trustedDevices = $totpEnabled && $tab === 'overview' ? TotpService::listTrustedDevices((int) $user->uid, $db) : [];
 $newTotpSecret = $totpEnabled ? '' : TotpService::generateSecret(20);
 $newTotpUri = $totpEnabled ? '' : TotpService::buildOtpAuthUri((string) $options->title, (string) $user->name, $newTotpSecret);
@@ -84,96 +86,59 @@ $pageSize = 50;
 $page = max(1, (int) ($request->get('page') ?? 1));
 
 // Firewall filters & pagination
-$fwQuery = Support::trim((string) ($request->get('q') ?? ''));
-$fwType = Support::trim((string) ($request->get('list_type') ?? ''));
-if ($fwType !== 'block' && $fwType !== 'allow') {
-    $fwType = '';
-}
+$fwQuery = '';
+$fwType = '';
 $bans = [];
 $bansTotal = 0;
 $wafEvents = [];
 if ($tab === 'firewall') {
-    $bCntQ = $db->select(['COUNT(*)' => 'cnt'])->from('table.securitykit_bans');
-    $bListQ = $db->select()->from('table.securitykit_bans');
-    if ($fwType !== '') {
-        $bCntQ->where('list_type = ?', $fwType);
-        $bListQ->where('list_type = ?', $fwType);
-    }
-    if ($fwQuery !== '') {
-        $like = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $fwQuery) . '%';
-        $bCntQ->where('(ip_cidr LIKE ? ESCAPE \'!\' OR reason LIKE ? ESCAPE \'!\')', $like, $like);
-        $bListQ->where('(ip_cidr LIKE ? ESCAPE \'!\' OR reason LIKE ? ESCAPE \'!\')', $like, $like);
-    }
-    $bCntObj = $db->fetchObject($bCntQ);
-    $bansTotal = is_object($bCntObj) ? (int) $bCntObj->cnt : 0;
-    $fwPages = max(1, (int) ceil($bansTotal / $pageSize));
-    if ($page > $fwPages) {
-        $page = $fwPages;
-    }
-    $bans = $db->fetchAll($bListQ->order('id', Db::SORT_DESC)->offset(($page - 1) * $pageSize)->limit($pageSize));
+    $banPage = ConsoleQueryService::queryBansPage(
+        $db,
+        (string) ($request->get('list_type') ?? ''),
+        (string) ($request->get('q') ?? ''),
+        $page,
+        $pageSize
+    );
+    $bans = $banPage['rows'];
+    $bansTotal = $banPage['total'];
+    $page = $banPage['page'];
+    $fwType = $banPage['listType'];
+    $fwQuery = $banPage['q'];
     $wafEvents = $db->fetchAll($db->select()->from('table.securitykit_events')->where('category IN (?, ?, ?)', 'waf', 'spam', 'xmlrpc')->order('id', Db::SORT_DESC)->limit(60));
 }
 
 // Audit filters & pagination
-$auQuery = Support::trim((string) ($request->get('q') ?? ''));
-$auCat = Support::trim((string) ($request->get('category') ?? ''));
-$auSev = Support::trim((string) ($request->get('severity') ?? ''));
-$auAct = Support::trim((string) ($request->get('action_taken') ?? ''));
-$auFrom = Support::trim((string) ($request->get('date_from') ?? ''));
-$auTo = Support::trim((string) ($request->get('date_to') ?? ''));
+$auQuery = '';
+$auCat = '';
+$auSev = '';
+$auAct = '';
+$auFrom = '';
+$auTo = '';
 $auditEvents = [];
 $auditTotal = 0;
 if ($tab === 'audit') {
-    $aCntQ = $db->select(['COUNT(*)' => 'cnt'])->from('table.securitykit_events');
-    $aListQ = $db->select()->from('table.securitykit_events');
-    if ($auCat !== '' && in_array($auCat, ['waf', 'login', 'spam', 'xmlrpc', 'upload', 'audit'], true)) {
-        $aCntQ->where('category = ?', $auCat);
-        $aListQ->where('category = ?', $auCat);
-    } else {
-        $auCat = '';
-    }
-    if ($auSev !== '' && in_array($auSev, ['info', 'warning', 'critical'], true)) {
-        $aCntQ->where('severity = ?', $auSev);
-        $aListQ->where('severity = ?', $auSev);
-    } else {
-        $auSev = '';
-    }
-    if ($auAct !== '' && in_array($auAct, ['blocked', 'observed', 'moderated', 'logged'], true)) {
-        $aCntQ->where('action_taken = ?', $auAct);
-        $aListQ->where('action_taken = ?', $auAct);
-    } else {
-        $auAct = '';
-    }
-    if ($auFrom !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $auFrom) === 1) {
-        $fTs = strtotime($auFrom . ' 00:00:00 UTC');
-        if (is_int($fTs)) {
-            $aCntQ->where('created_at >= ?', $fTs);
-            $aListQ->where('created_at >= ?', $fTs);
-        }
-    } else {
-        $auFrom = '';
-    }
-    if ($auTo !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $auTo) === 1) {
-        $tTs = strtotime($auTo . ' 23:59:59 UTC');
-        if (is_int($tTs)) {
-            $aCntQ->where('created_at <= ?', $tTs);
-            $aListQ->where('created_at <= ?', $tTs);
-        }
-    } else {
-        $auTo = '';
-    }
-    if ($auQuery !== '') {
-        $like = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $auQuery) . '%';
-        $aCntQ->where('(summary LIKE ? ESCAPE \'!\' OR ip LIKE ? ESCAPE \'!\' OR target_account LIKE ? ESCAPE \'!\' OR rule_id LIKE ? ESCAPE \'!\')', $like, $like, $like, $like);
-        $aListQ->where('(summary LIKE ? ESCAPE \'!\' OR ip LIKE ? ESCAPE \'!\' OR target_account LIKE ? ESCAPE \'!\' OR rule_id LIKE ? ESCAPE \'!\')', $like, $like, $like, $like);
-    }
-    $aCntObj = $db->fetchObject($aCntQ);
-    $auditTotal = is_object($aCntObj) ? (int) $aCntObj->cnt : 0;
-    $auPages = max(1, (int) ceil($auditTotal / $pageSize));
-    if ($page > $auPages) {
-        $page = $auPages;
-    }
-    $auditEvents = $db->fetchAll($aListQ->order('id', Db::SORT_DESC)->offset(($page - 1) * $pageSize)->limit($pageSize));
+    $auditPage = ConsoleQueryService::queryAuditEventsPage(
+        $db,
+        [
+            'q' => (string) ($request->get('q') ?? ''),
+            'category' => (string) ($request->get('category') ?? ''),
+            'severity' => (string) ($request->get('severity') ?? ''),
+            'action_taken' => (string) ($request->get('action_taken') ?? ''),
+            'date_from' => (string) ($request->get('date_from') ?? ''),
+            'date_to' => (string) ($request->get('date_to') ?? '')
+        ],
+        $page,
+        $pageSize
+    );
+    $auditEvents = $auditPage['rows'];
+    $auditTotal = $auditPage['total'];
+    $page = $auditPage['page'];
+    $auQuery = $auditPage['filters']['q'];
+    $auCat = $auditPage['filters']['category'];
+    $auSev = $auditPage['filters']['severity'];
+    $auAct = $auditPage['filters']['action_taken'];
+    $auFrom = $auditPage['filters']['date_from'];
+    $auTo = $auditPage['filters']['date_to'];
 }
 
 $snippets = $tab === 'scanner' ? IntegrityScanner::generateHardeningSnippets() : ['nginx' => '', 'apache' => '', 'caddy' => '', 'litehttpd' => ''];
@@ -314,8 +279,16 @@ include 'menu.php';
                     <div class="sk-panel">
                         <h3 style="margin:0 0 6px;font-size:15px;">管理员纯本地 TOTP 两步验证（持久化独立主密钥 v2，修改 config.inc.php 不受影响）</h3>
                         <?php if ($totpEnabled) : ?>
+                            <?php if ($hasLegacyRc) : ?>
+                                <div style="background:#fffbeb;border:1px solid #f59e0b;color:#92400e;border-radius:8px;padding:10px 12px;margin:8px 0;">
+                                    检测到当前恢复码由 <strong>v1.0.0 旧版</strong>生成（仍依赖 <code>config.inc.php</code> 文件摘要）。请尽快点击下方「重新生成恢复码」升级为持久化主密钥 <code>v2</code> 恢复码！
+                                </div>
+                            <?php endif; ?>
                             <p><span class="sk-pill sk-pill-pass">已启用</span> 当前账号剩余恢复码：<strong><?php echo TotpService::countRecoveryCodes((int) $user->uid, $db); ?></strong> 个，活跃信任设备：<strong><?php echo count($trustedDevices); ?></strong> 台。</p>
                             <div class="sk-form-inline" style="margin-top:10px;margin-bottom:12px;">
+                                <form method="post" action="<?php echo Support::escHtml($security->getIndex($actionBase . 'totp_regen_recovery')); ?>" onsubmit="return confirm('确认重新生成 8 个 v2 恢复码？（旧恢复码与信任设备将立即失效）');">
+                                    <button type="submit" class="btn btn-s primary">重新生成恢复码</button>
+                                </form>
                                 <form method="post" action="<?php echo Support::escHtml($security->getIndex($actionBase . 'totp_revoke_devices')); ?>">
                                     <button type="submit" class="btn btn-s">撤销全部信任设备</button>
                                 </form>
