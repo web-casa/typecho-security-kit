@@ -1,0 +1,58 @@
+{
+  "name": "web-casa/typecho-security-kit",
+  "description": "UX-first, zero-runtime-dependency security suite (Typecho安全卫士) for Typecho 1.2.1, 1.3.0, and 1.3.1-rc (master) across PHP 7.4-8.6.",
+  "type": "typecho-plugin",
+  "license": "MIT",
+  "homepage": "https://web.casa/typecho",
+  "authors": [
+    {
+      "name": "web.casa",
+      "homepage": "https://web.casa/typecho"
+    }
+  ],
+  "support": {
+    "issues": "https://github.com/web-casa/typecho-security-kit/issues",
+    "source": "https://github.com/web-casa/typecho-security-kit"
+  },
+  "require": {
+    "php": ">=7.4",
+    "ext-json": "*",
+    "ext-mbstring": "*",
+    "ext-openssl": "*",
+    "ext-pdo": "*"
+  },
+  "require-dev": {
+    "dealerdirect/phpcodesniffer-composer-installer": "^1.0",
+    "friendsofphp/php-cs-fixer": "^3.68",
+    "phpcompatibility/php-compatibility": "dev-develop",
+    "phpstan/phpstan": "^2.1",
+    "phpstan/phpstan-strict-rules": "^2.0",
+    "phpunit/phpunit": "^9.6.22",
+    "squizlabs/php_codesniffer": "^4.0.2"
+  },
+  "autoload": {
+    "psr-4": {
+      "TypechoPlugin\\SecurityKit\\": ""
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "TypechoPlugin\\SecurityKit\\Tests\\": "tests/"
+    }
+  },
+  "config": {
+    "allow-plugins": {
+      "dealerdirect/phpcodesniffer-composer-installer": true
+    },
+    "sort-packages": true
+  },
+  "scripts": {
+    "cs": "php-cs-fixer fix --dry-run --diff",
+    "cs:fix": "php-cs-fixer fix",
+    "phpcompat": "phpcs",
+    "phpstan": "phpstan analyse --no-progress",
+    "test": "phpunit",
+    "build": "bash scripts/build-release.sh",
+    "qa": "bash scripts/qa.sh"
+  }
+}

@@ -1,0 +1,86 @@
+# Typecho安全卫士 (`SecurityKit`)
+
+[![QA](https://github.com/web-casa/typecho-security-kit/actions/workflows/qa.yml/badge.svg)](https://github.com/web-casa/typecho-security-kit/actions/workflows/qa.yml)
+![Typecho](https://img.shields.io/badge/Typecho-1.2.1%20~%201.3.1--rc-467b96)
+![PHP](https://img.shields.io/badge/PHP-7.4%20~%208.6-777bb4)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+融合 Wordfence 与 All-In-One Security (AIOS) 工程质感的 **Typecho 免费开源安全套件**，**运行时零第三方依赖**，坚持「体验优先」原则：正常请求零数据库写入、普通访客零打扰、已授权编辑写技术文章零误杀。
+
+[官网主页](https://web.casa/typecho) · [下载安装包 `SecurityKit.zip`](https://github.com/web-casa/typecho-security-kit/releases/latest) · [反馈问题](https://github.com/web-casa/typecho-security-kit/issues)
+
+## 核心特性
+
+- **双模式设置与安全中心控制台**：内置「简单模式（8 项常用开关）/ 高级模式（5 大专家模块）」无损切换；「控制台 → 安全中心」提供 **0–100 配置健康评分环**、**近 7 天内联纯 SVG 趋势图**、封禁/白名单管理、误报一键加白与审计流。
+- **双管道轻量 WAF + 可选 `.user.ini` 前置加速**：默认零改动覆盖前台 `/action/*` 与后台 `/admin/*`；支持 `observe / balanced / strict` 模式及基于真实角色 + CSRF 的编辑字段豁免；高级模式可选一键启用 `.user.ini` (`auto_prepend_file`) 并支持两阶段安全停用。
+- **三级可插拔人机验证（含开源 ALTCHA v1 / PoW）**：默认无感被动（时间戳签名 + 蜜罐 + 可疑转待审）；一键切换 **免 Key 纯本地 SHA-256 PoW**（Web Worker 后台异步计算 + 纯 JS 回退 + 数据库原子防重放）；同时预留 **Cloudflare Turnstile**（严格三态校验，仅网络故障按策略保护）。
+- **前置零泄漏 TOTP 2FA & 无损隐身门禁**：RFC 6238 TOTP + AES-256-GCM 独立密钥加密 + **纯 PHP 本地内联 SVG 二维码**（密钥零外发）+ 8 个原子核销恢复码 + HTTPS 专属 30 天信任设备；无损隐身门禁与前置阶梯限流可有效阻断绕过登录页爆破耗尽 PHP-FPM `sleep(3)`。
+- **攻击面收敛与只读完整性体检**：前置拦截 XML-RPC / Pingback / multicall（防止晚期 SSRF）、非接管式上传安全预检、双端禁用主题源码在线编辑、谦让式安全响应头、核心文件 SHA-256 基线对比及 **Nginx / Apache / Caddy / LiteHTTPD** 4 种硬化规则一键参考。
+- **异步冷却聚合告警**：SSRF 防护 Webhook（飞书 / 企业微信 / 钉钉 / Telegram / Bark / 通用 JSON，绑定解析 IP 防 DNS 重绑定）+ 纯原生 PHP TLS SMTP（`465 SSL` / `587 STARTTLS`，失败绝不降级明文）与 `mail()` 可选回退。
+
+## 产品截图
+
+### 后台设置（简单模式）
+![后台设置简单模式](docs/screenshots/01-simple-settings.png)
+
+### 后台设置（高级模式与专家分组）
+![后台设置高级模式](docs/screenshots/02-advanced-settings.png)
+
+### 安全中心控制台（健康评分、7 天趋势与纯本地 SVG 二维码）
+![安全中心控制台概览与 2FA](docs/screenshots/03-security-overview-2fa.png)
+
+### 防火墙与黑白名单管理（误报一键加白）
+![防火墙与黑白名单管理](docs/screenshots/04-firewall-and-allowlist.png)
+
+### 核心文件只读完整性体检与四类 Web Server 硬化配置
+![完整性体检与硬化配置参考](docs/screenshots/05-integrity-and-snippets.png)
+
+### 前置零泄漏两步验证与 30 天信任设备登录拦截
+![两步验证登录拦截](docs/screenshots/06-2fa-login.png)
+
+### 对访客友好的中文安全防火墙拦截页
+![友好中文防火墙拦截页](docs/screenshots/07-friendly-block.png)
+
+## 实测兼容矩阵与部署要点
+
+以下组合已在独立真实 KVM 虚拟机完成激活、业务回归、攻击模拟、TLS/2FA 信任设备、硬化规则及日志审计验证（全部 PHP `7.4 ~ 8.6` 语法与兼容规则同时通过静态检查与单元测试）：
+
+| Web Server | PHP 运行模式 | 数据库后端 | Typecho 版本 | 系统 / 特殊环境 |
+| --- | --- | --- | --- | --- |
+| Nginx `1.26.3` | PHP `8.4.29` (`fpm-fcgi`) | MariaDB `11.8.10` | `v1.3.0` | Debian 13 (trixie)，HTTPS + 信任设备 |
+| Apache `2.4.72` | PHP `8.2.37` (`mod_php` & `mpm_event` + `proxy_fcgi`) | PostgreSQL `15.20` | `1.3.1-rc` (`master`) | Debian 12 (bookworm)，双模式 + `.user.ini` 前置加速 |
+| Caddy `2.6.2` | PHP `8.3.6` (`fpm-fcgi`) | MySQL `8.0.46` | `v1.3.0` | Ubuntu 24.04.5 LTS，HTTPS HTTP/2 + 信任设备 |
+| LiteHTTPD `1.9.6` | `lsphp 7.4.33` (`litespeed`) | SQLite `3.34.1` | `v1.2.1` | Rocky Linux 9.9，`SELinux Enforcing` + `.htaccess` 伪静态 |
+
+- **Caddy v2 可信反代**：Caddy `2.6` 在 `php_fastcgi { trusted_proxies 127.0.0.1 ... }` 中配置可信代理（Caddy `2.7+` 支持全局 `servers { trusted_proxies ... }`）；默认自动剥离客户端伪造的 `X-Forwarded-For`。
+- **LiteHTTPD / OpenLiteSpeed `REMOTE_ADDR` 覆盖风险**：LiteHTTPD / OLS 默认开启 `useIpInProxyHeader` 时可能用请求头 `X-Forwarded-For` 直接改写 `$_SERVER['REMOTE_ADDR']`；直连公网站点务必设置 `useIpInProxyHeader 0`（或仅信任前置反代），防止伪造源 IP 绕过限流与封禁。
+- **显式绑定 `server_name` 防 `Host` 头污染**：插件自身重定向均强制读取数据库 `siteUrl`，但 Typecho 内核部分跳转仍使用动态 `HTTP_HOST`，生产环境建议配置明确域名与默认兜底站点。
+
+## 快速安装
+
+1. 从 Releases 下载 `SecurityKit.zip`，解压 `SecurityKit/` 至 Typecho 站点的 `usr/plugins/SecurityKit/`。
+2. 登录 Typecho 后台 **控制台 → 插件**，启用 **Typecho安全卫士**。
+3. 前往 **控制台 → 安全中心** 查看健康评分，或在插件「设置」页按需调整模式与告警参数。
+
+## 紧急逃生舱（防自锁）
+
+若因反向代理配置失误或忘记隐身门禁密钥导致无法登录后台，只需在站点根目录 `config.inc.php` 中临时添加一行即可立即旁路全部拦截：
+
+```php
+define('__SECURITYKIT_BYPASS__', true);
+```
+
+登录修复配置后移除该行即可恢复防护。
+
+## 本地开发与验证
+
+```bash
+composer install
+bash scripts/qa.sh
+```
+
+完整兼容矩阵：PHP `7.4 ~ 8.6` × Typecho `v1.2.1` / `v1.3.0` / `master` × MySQL / MariaDB / PostgreSQL / SQLite3。
+
+## 开源协议
+
+[MIT License](LICENSE) © [web.casa](https://web.casa/typecho)

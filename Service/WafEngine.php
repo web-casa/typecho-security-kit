@@ -1,0 +1,531 @@
+<?php
+
+declare(strict_types=1);
+
+namespace TypechoPlugin\SecurityKit\Service;
+
+if (!defined('__TYPECHO_ROOT_DIR__') && !defined('__SECURITYKIT_PREPEND__')) {
+    exit;
+}
+
+/**
+ * Modular, low-false-positive WAF rule engine with rule families
+ * (sqli/xss/lfi/rce/ssrf/probe), observe/balanced/strict modes, allowlists,
+ * and authenticated role+CSRF field-level editing exemptions.
+ */
+final class WafEngine
+{
+    private const MAX_RECURSION_DEPTH = 6;
+    private const MAX_SCANNED_FIELDS = 200;
+    private const MAX_FIELD_BYTES = 16384;
+
+    /**
+     * @return array<int, array{id: string, family: string, severity: string, mode: string, targets: array<int, string>, pattern: string, label: string}>
+     */
+    public static function rules(): array
+    {
+        return [
+            // Probe rules (safe to run even before CMS auth context)
+            [
+                'id' => 'PROBE-001',
+                'family' => 'probe',
+                'severity' => 'warning',
+                'mode' => 'balanced',
+                'targets' => ['uri'],
+                'pattern' => '#(?:^|/)(?:\.env(?:\.[a-z0-9_-]+)?|\.git(?:/|$)|\.svn(?:/|$)|\.hg(?:/|$)|\.htaccess|\.htpasswd|\.user\.ini|wp-config\.php|web\.config)(?:$|[/?])#i',
+                'label' => '敏感配置或版本库路径探测'
+            ],
+            [
+                'id' => 'PROBE-002',
+                'family' => 'probe',
+                'severity' => 'warning',
+                'mode' => 'balanced',
+                'targets' => ['uri'],
+                'pattern' => '#(?:^|/)(?:wp-admin|wp-login\.php|wp-includes|phpmyadmin|pma|adminer\.php|eval-stdin\.php|shell\.php|alfa\.php|cgi-bin/)(?:$|[/?])#i',
+                'label' => '常见后台/后门路径扫描'
+            ],
+            [
+                'id' => 'PROBE-003',
+                'family' => 'probe',
+                'severity' => 'warning',
+                'mode' => 'strict',
+                'targets' => ['uri'],
+                'pattern' => '#\.(?:sql|bak|old|orig|swp|save|tar\.gz|zip\.bak)(?:$|[?])#i',
+                'label' => '备份或数据库转储文件探测'
+            ],
+            // SQL injection rules
+            [
+                'id' => 'SQLI-001',
+                'family' => 'sqli',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body', 'cookie'],
+                'pattern' => '/\bunion\s+(?:all\s+)?select\b/i',
+                'label' => 'SQL UNION SELECT 联合查询注入'
+            ],
+            [
+                'id' => 'SQLI-002',
+                'family' => 'sqli',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body'],
+                'pattern' => '/\b(?:sleep|benchmark|pg_sleep|waitfor\s+delay)\s*\(\s*\d+/i',
+                'label' => 'SQL 时间盲注函数'
+            ],
+            [
+                'id' => 'SQLI-003',
+                'family' => 'sqli',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body'],
+                'pattern' => '/\b(?:extractvalue|updatexml)\s*\(|information_schema\.(?:tables|columns|schemata)/i',
+                'label' => 'SQL 报错或元数据探测注入'
+            ],
+            [
+                'id' => 'SQLI-004',
+                'family' => 'sqli',
+                'severity' => 'warning',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body'],
+                'pattern' => '/(?:\'|\")\s*(?:or|and)\s+(?:\d+\s*=\s*\d+|\'[^\']{1,16}\'\s*=\s*\'[^\']{1,16}\'|true\b)/i',
+                'label' => 'SQL 布尔永真绕过特征'
+            ],
+            [
+                'id' => 'SQLI-005',
+                'family' => 'sqli',
+                'severity' => 'warning',
+                'mode' => 'strict',
+                'targets' => ['query', 'body'],
+                'pattern' => '/;\s*(?:drop|truncate|alter|delete\s+from|insert\s+into|update\s+\w+\s+set)\b/i',
+                'label' => 'SQL 堆叠危险语句'
+            ],
+            // XSS rules
+            [
+                'id' => 'XSS-001',
+                'family' => 'xss',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['uri', 'query', 'body'],
+                'pattern' => '/<\s*script\b[^>]*>/i',
+                'label' => 'XSS <script> 标签注入'
+            ],
+            [
+                'id' => 'XSS-002',
+                'family' => 'xss',
+                'severity' => 'warning',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body'],
+                'pattern' => '/<\s*(?:svg|img|iframe|object|embed|body|details|marquee)\b[^>]{0,200}\bon(?:error|load|mouseover|focus|toggle|animationstart)\s*=/i',
+                'label' => 'XSS HTML 事件属性注入'
+            ],
+            [
+                'id' => 'XSS-003',
+                'family' => 'xss',
+                'severity' => 'warning',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body'],
+                'pattern' => '/\b(?:javascript|vbscript|data)\s*:\s*(?:text\/html|[^;\s]{0,30}\b(?:alert|prompt|confirm|eval|document\.))/i',
+                'label' => 'XSS 伪协议脚本载荷'
+            ],
+            // LFI / path traversal
+            [
+                'id' => 'LFI-001',
+                'family' => 'lfi',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['uri', 'query', 'body'],
+                'pattern' => '/(?:\.\.[\/\\\\]){2,}/',
+                'label' => '目录穿越路径序列 (../)'
+            ],
+            [
+                'id' => 'LFI-002',
+                'family' => 'lfi',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['uri', 'query', 'body'],
+                'pattern' => '/\b(?:php:\/\/(?:filter|input|expect|phar)|phar:\/\/|expect:\/\/|zip:\/\/|file:\/\/\/etc\/)/i',
+                'label' => 'PHP 危险流封装伪协议'
+            ],
+            [
+                'id' => 'LFI-003',
+                'family' => 'lfi',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['uri', 'query', 'body'],
+                'pattern' => '/\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/environ|win\.ini/i',
+                'label' => '系统敏感文件读取特征'
+            ],
+            // RCE / injection
+            [
+                'id' => 'RCE-001',
+                'family' => 'rce',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body', 'header'],
+                'pattern' => '/\$\{\s*jndi\s*:\s*(?:ldap|ldaps|rmi|dns|iiop)\s*:/i',
+                'label' => 'Log4Shell JNDI 远程注入'
+            ],
+            [
+                'id' => 'RCE-002',
+                'family' => 'rce',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body'],
+                'pattern' => '/\b(?:eval|assert|system|exec|passthru|shell_exec|proc_open|popen)\s*\(\s*(?:\$_(?:GET|POST|REQUEST|COOKIE)|base64_decode|gzinflate|chr\()/i',
+                'label' => 'PHP 动态代码执行载荷'
+            ],
+            [
+                'id' => 'RCE-003',
+                'family' => 'rce',
+                'severity' => 'warning',
+                'mode' => 'strict',
+                'targets' => ['query', 'body'],
+                'pattern' => '/(?:;|\|\||&&|\|)\s*(?:cat\s+\/etc|whoami|id\b|curl\s+https?:|wget\s+https?:|nc\s+-[el]|bash\s+-i)/i',
+                'label' => 'OS 命令注入特征'
+            ],
+            [
+                'id' => 'RCE-004',
+                'family' => 'rce',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body', 'cookie'],
+                'pattern' => '/O:\d+:"[A-Za-z0-9_\\\\]+":\d+:\{/i',
+                'label' => '可疑 PHP 对象反序列化载荷'
+            ],
+            // SSRF
+            [
+                'id' => 'SSRF-001',
+                'family' => 'ssrf',
+                'severity' => 'critical',
+                'mode' => 'balanced',
+                'targets' => ['query', 'body'],
+                'pattern' => '/https?:\/\/(?:169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)(?:\/|:|$)/i',
+                'label' => '云主机元数据 SSRF 探测'
+            ],
+            [
+                'id' => 'SSRF-002',
+                'family' => 'ssrf',
+                'severity' => 'warning',
+                'mode' => 'strict',
+                'targets' => ['query', 'body'],
+                'pattern' => '/(?:gopher|dict|ldap):\/\/[^\s]{1,120}/i',
+                'label' => '非 HTTP 危险 SSRF 协议'
+            ]
+        ];
+    }
+
+    /**
+     * Evaluates deterministic URI probe rules only (safe before DB/CMS auth context).
+     *
+     * @param array<int, string> $rulesets
+     * @param array<int, string> $allowRules
+     * @param array<int, string> $allowPaths
+     * @return array{ruleId: string, family: string, severity: string, label: string, target: string, snippet: string}|null
+     */
+    public static function inspectProbeUri(
+        string $uri,
+        string $mode,
+        array $rulesets,
+        array $allowRules,
+        array $allowPaths
+    ): ?array {
+        if ($mode === 'off' || !in_array('probe', $rulesets, true)) {
+            return null;
+        }
+        $decodedUri = self::normalizeValue($uri);
+        if (self::isPathAllowlisted($decodedUri, $allowPaths)) {
+            return null;
+        }
+
+        foreach (self::rules() as $rule) {
+            if ($rule['family'] !== 'probe') {
+                continue;
+            }
+            if (!self::ruleActiveForMode($rule['mode'], $mode)) {
+                continue;
+            }
+            if (in_array($rule['id'], $allowRules, true)) {
+                continue;
+            }
+            if (@preg_match($rule['pattern'], $decodedUri) === 1) {
+                return [
+                    'ruleId' => $rule['id'],
+                    'family' => $rule['family'],
+                    'severity' => $rule['severity'],
+                    'label' => $rule['label'],
+                    'target' => 'uri',
+                    'snippet' => self::safeSnippet($decodedUri)
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Full request inspection with optional field-level exemptions (populated ONLY
+     * after verifying authentic CMS login + role + exact action + CSRF token).
+     *
+     * @param array<string, mixed> $config
+     * @param array<string, mixed> $query
+     * @param array<string, mixed> $body
+     * @param array<string, mixed> $cookies
+     * @param array<string, mixed> $headers
+     * @param array<int, string> $exemptBodyFields
+     * @return array{ruleId: string, family: string, severity: string, label: string, target: string, snippet: string}|null
+     */
+    public static function inspectRequest(
+        array $config,
+        string $uri,
+        array $query,
+        array $body,
+        array $cookies = [],
+        array $headers = [],
+        array $exemptBodyFields = []
+    ): ?array {
+        $mode = (string) ($config['wafMode'] ?? 'balanced');
+        if ($mode === 'off') {
+            return null;
+        }
+        $rawRulesets = $config['wafRulesets'] ?? [];
+        $rulesets = is_array($rawRulesets) ? $rawRulesets : [];
+        if (count($rulesets) === 0) {
+            return null;
+        }
+
+        $allowRules = self::normalizeList($config['wafAllowRules'] ?? '');
+        $allowPaths = self::normalizeList($config['wafAllowPaths'] ?? '');
+        $decodedUri = self::normalizeValue($uri);
+        if (self::isPathAllowlisted($decodedUri, $allowPaths)) {
+            return null;
+        }
+
+        $activeRules = [];
+        foreach (self::rules() as $rule) {
+            if (!in_array($rule['family'], $rulesets, true)) {
+                continue;
+            }
+            if (!self::ruleActiveForMode($rule['mode'], $mode)) {
+                continue;
+            }
+            if (in_array($rule['id'], $allowRules, true)) {
+                continue;
+            }
+            $activeRules[] = $rule;
+        }
+        if (count($activeRules) === 0) {
+            return null;
+        }
+
+        $fieldCount = 0;
+
+        // 1. URI
+        $hit = self::matchValueAgainstRules('uri', $decodedUri, $activeRules);
+        if ($hit !== null) {
+            return $hit;
+        }
+
+        // 2. Query parameters
+        $queryFlat = [];
+        self::flattenInput('query', $query, $queryFlat, 0, $fieldCount, []);
+        foreach ($queryFlat as $item) {
+            $hit = self::matchValueAgainstRules($item['label'], $item['value'], $activeRules, 'query');
+            if ($hit !== null) {
+                return $hit;
+            }
+        }
+
+        // 3. Body parameters (with exact top-level key exemption for authorized editors)
+        $bodyFlat = [];
+        self::flattenInput('body', $body, $bodyFlat, 0, $fieldCount, $exemptBodyFields);
+        foreach ($bodyFlat as $item) {
+            $hit = self::matchValueAgainstRules($item['label'], $item['value'], $activeRules, 'body');
+            if ($hit !== null) {
+                return $hit;
+            }
+        }
+
+        // 4. Cookies (never log cookie value snippet)
+        $cookieFlat = [];
+        self::flattenInput('cookie', $cookies, $cookieFlat, 0, $fieldCount, []);
+        foreach ($cookieFlat as $item) {
+            $hit = self::matchValueAgainstRules($item['label'], $item['value'], $activeRules, 'cookie');
+            if ($hit !== null) {
+                $hit['snippet'] = '[redacted cookie value]';
+
+                return $hit;
+            }
+        }
+
+        // 5. Inspect safe scalar headers (User-Agent, Referer)
+        foreach (['HTTP_USER_AGENT' => 'header:user-agent', 'HTTP_REFERER' => 'header:referer'] as $srvKey => $hLabel) {
+            if (!isset($headers[$srvKey]) || !is_string($headers[$srvKey])) {
+                continue;
+            }
+            $hit = self::matchValueAgainstRules($hLabel, self::normalizeValue($headers[$srvKey]), $activeRules, 'header');
+            if ($hit !== null) {
+                return $hit;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<int, string> $allowList
+     * @param array<int, string> $banList
+     * @return string 'allow' | 'block' | 'none'
+     */
+    public static function evaluateIpLists(string $ip, array $allowList, array $banList): string
+    {
+        if (IpResolver::matchesAnyCidr($ip, $allowList)) {
+            return 'allow';
+        }
+        if (IpResolver::matchesAnyCidr($ip, $banList)) {
+            return 'block';
+        }
+
+        return 'none';
+    }
+
+    /**
+     * @param array<int, string> $allowPaths
+     */
+    public static function isPathAllowlisted(string $decodedUri, array $allowPaths): bool
+    {
+        $qPos = strpos($decodedUri, '?');
+        $path = $qPos !== false ? substr($decodedUri, 0, $qPos) : $decodedUri;
+        foreach ($allowPaths as $prefix) {
+            $clean = Support::trim($prefix);
+            if ($clean !== '' && Support::startsWith($path, $clean)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<int, array{id: string, family: string, severity: string, mode: string, targets: array<int, string>, pattern: string, label: string}> $rules
+     * @return array{ruleId: string, family: string, severity: string, label: string, target: string, snippet: string}|null
+     */
+    private static function matchValueAgainstRules(
+        string $targetLabel,
+        string $value,
+        array $rules,
+        string $bucket = ''
+    ): ?array {
+        if ($value === '') {
+            return null;
+        }
+        $targetBucket = $bucket !== '' ? $bucket : $targetLabel;
+        foreach ($rules as $rule) {
+            if (!in_array($targetBucket, $rule['targets'], true)) {
+                continue;
+            }
+            if (@preg_match($rule['pattern'], $value) === 1) {
+                return [
+                    'ruleId' => $rule['id'],
+                    'family' => $rule['family'],
+                    'severity' => $rule['severity'],
+                    'label' => $rule['label'],
+                    'target' => Support::truncateBytes($targetLabel, 64),
+                    'snippet' => self::safeSnippet($value)
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @param array<int, array{label: string, value: string}> $out
+     * @param array<int, string> $exemptTopKeys
+     */
+    private static function flattenInput(
+        string $prefix,
+        array $input,
+        array &$out,
+        int $depth,
+        int &$fieldCount,
+        array $exemptTopKeys
+    ): void {
+        if ($depth > self::MAX_RECURSION_DEPTH || $fieldCount >= self::MAX_SCANNED_FIELDS) {
+            return;
+        }
+        foreach ($input as $k => $v) {
+            if ($fieldCount >= self::MAX_SCANNED_FIELDS) {
+                return;
+            }
+            $keyStr = (string) $k;
+            if ($depth === 0 && in_array($keyStr, $exemptTopKeys, true)) {
+                continue;
+            }
+            $label = $prefix . '.' . $keyStr;
+            if (is_array($v)) {
+                self::flattenInput($label, $v, $out, $depth + 1, $fieldCount, []);
+            } elseif (is_scalar($v)) {
+                $fieldCount++;
+                $strVal = Support::truncateBytes(self::normalizeValue((string) $v), self::MAX_FIELD_BYTES);
+                $out[] = ['label' => $label, 'value' => $strVal];
+            }
+        }
+    }
+
+    private static function normalizeValue(string $raw): string
+    {
+        $clean = str_replace("\0", '', $raw);
+        // Single-pass decode only to match server parsing semantics without double-decode loops.
+        $decoded = rawurldecode($clean);
+
+        return str_replace("\0", '', $decoded);
+    }
+
+    private static function ruleActiveForMode(string $ruleMode, string $configuredMode): bool
+    {
+        if ($configuredMode === 'strict') {
+            return true;
+        }
+
+        return $ruleMode === 'balanced';
+    }
+
+    /**
+     * @param mixed $raw
+     * @return array<int, string>
+     */
+    private static function normalizeList($raw): array
+    {
+        if (is_array($raw)) {
+            $out = [];
+            foreach ($raw as $item) {
+                if (is_scalar($item)) {
+                    $s = Support::trim((string) $item);
+                    if ($s !== '') {
+                        $out[] = $s;
+                    }
+                }
+            }
+
+            return array_values(array_unique($out));
+        }
+        if (is_string($raw) && Support::trim($raw) !== '') {
+            $parts = preg_split('/[\r\n,]+/', $raw);
+
+            return is_array($parts) ? array_values(array_filter(array_map([Support::class, 'trim'], $parts), static function (string $s): bool {
+                return $s !== '';
+            })) : [];
+        }
+
+        return [];
+    }
+
+    private static function safeSnippet(string $value): string
+    {
+        $single = preg_replace('/[\r\n\t]+/', ' ', $value);
+        $text = is_string($single) ? $single : $value;
+
+        return Support::truncateBytes($text, 160);
+    }
+}
