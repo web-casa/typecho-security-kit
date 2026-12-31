@@ -286,13 +286,13 @@ final class Support
         }
 
         $target = $sub === '' ? $base : $base . DIRECTORY_SEPARATOR . trim($sub, '/\\');
-        if (!self::ensurePrivateDir($base)) {
+        if (!self::ensurePrivateDir($base, true)) {
             self::$persistentDirDegraded = true;
 
             return self::privateDir($sub);
         }
         self::hardenWebProtectedDir($base);
-        if ($target !== $base && !self::ensurePrivateDir($target)) {
+        if ($target !== $base && !self::ensurePrivateDir($target, true)) {
             return '';
         }
 
@@ -334,7 +334,7 @@ final class Support
             if (!self::isAbsolutePath($newClean) || is_link($newClean)) {
                 return ['ok' => false, 'message' => '自定义私有目录必须为非符号链接的绝对路径。'];
             }
-            if (!self::ensurePrivateDir($newClean)) {
+            if (!self::ensurePrivateDir($newClean, true)) {
                 return [
                     'ok' => false,
                     'message' => '无法创建或安全校验目标私有目录，请检查权限与归属（拒绝复用非空业务目录）。'
@@ -351,7 +351,7 @@ final class Support
             } else {
                 $newDir = self::resolvePersistentBase('');
             }
-            if ($newDir === '' || !self::ensurePrivateDir($newDir)) {
+            if ($newDir === '' || !self::ensurePrivateDir($newDir, true)) {
                 return ['ok' => false, 'message' => '无法准备默认持久化目录，已取消切换。'];
             }
             self::hardenWebProtectedDir($newDir);
@@ -435,7 +435,7 @@ final class Support
             && !is_link(self::trim($envDir))
         ) {
             $cand = rtrim(self::trim($envDir), '/\\');
-            if (self::ensurePrivateDir($cand)) {
+            if (self::ensurePrivateDir($cand, true)) {
                 return $cand;
             }
         }
@@ -446,7 +446,7 @@ final class Support
             && !is_link(self::trim($customDir))
         ) {
             $cand = rtrim(self::trim($customDir), '/\\');
-            if (self::ensurePrivateDir($cand)) {
+            if (self::ensurePrivateDir($cand, true)) {
                 return $cand;
             }
         }
@@ -459,15 +459,32 @@ final class Support
         $anchorInfo = self::readAnchorInfo();
         if ($anchorInfo['custom'] !== '' && self::isAbsolutePath($anchorInfo['custom'])) {
             $cPath = rtrim($anchorInfo['custom'], '/\\');
-            if (!is_link($cPath) && self::ensurePrivateDir($cPath)) {
+            if (!is_link($cPath) && self::ensurePrivateDir($cPath, true)) {
                 return $cPath;
             }
+            self::recordDegradation(
+                'persistent_dir',
+                'Configured custom anchor directory is inaccessible for current user.'
+            );
+
+            return '';
         }
         if ($anchorInfo['dir'] !== '') {
             $full = $usrDir . DIRECTORY_SEPARATOR . $anchorInfo['dir'];
-            if (self::ensurePrivateDir($full)) {
+            if (self::ensurePrivateDir($full, true)) {
                 return $full;
             }
+            self::recordDegradation('persistent_dir', 'Anchored persistent directory is owned by another OS user.');
+
+            return '';
+        }
+        if (is_file($anchorPath) || is_link($anchorPath)) {
+            self::recordDegradation(
+                'persistent_dir',
+                'Existing anchor file cannot be read or parsed; refusing to overwrite.'
+            );
+
+            return '';
         }
 
         if (!is_writable($usrDir)) {
@@ -478,19 +495,43 @@ final class Support
         $lockPath = $usrDir . DIRECTORY_SEPARATOR . '.securitykit-anchor.lock';
         $fp = !is_link($lockPath) ? @fopen($lockPath, 'c+') : false;
         if (is_resource($fp)) {
+            self::preserveParentOwnershipIfRoot($lockPath, $usrDir);
             @flock($fp, LOCK_EX);
         }
         try {
             $recheck = self::readAnchorInfo();
+            if ($recheck['custom'] !== '' && self::isAbsolutePath($recheck['custom'])) {
+                $cPath = rtrim($recheck['custom'], '/\\');
+                if (!is_link($cPath) && self::ensurePrivateDir($cPath, true)) {
+                    return $cPath;
+                }
+                self::recordDegradation(
+                    'persistent_dir',
+                    'Configured custom anchor directory is inaccessible for current user.'
+                );
+
+                return '';
+            }
             if ($recheck['dir'] !== '') {
                 $full = $usrDir . DIRECTORY_SEPARATOR . $recheck['dir'];
-                if (self::ensurePrivateDir($full)) {
+                if (self::ensurePrivateDir($full, true)) {
                     return $full;
                 }
+                self::recordDegradation('persistent_dir', 'Anchored persistent directory is owned by another OS user.');
+
+                return '';
+            }
+            if (is_file($anchorPath) || is_link($anchorPath)) {
+                self::recordDegradation(
+                    'persistent_dir',
+                    'Existing anchor file cannot be read or parsed; refusing to overwrite.'
+                );
+
+                return '';
             }
             $dirName = 'securitykit-' . self::randomHex(12);
             $full = $usrDir . DIRECTORY_SEPARATOR . $dirName;
-            if (!self::ensurePrivateDir($full)) {
+            if (!self::ensurePrivateDir($full, true)) {
                 return '';
             }
             if (!self::writeProtectedJsonFile($anchorPath, ['dir' => $dirName, 'custom' => ''], 0600)) {
@@ -515,6 +556,7 @@ final class Support
         if (!is_file($marker) && !is_link($marker)) {
             @file_put_contents($marker, "securitykit-private\n", LOCK_EX);
             @chmod($marker, 0600);
+            self::preserveParentOwnershipIfRoot($marker, $dir);
         }
         $ht = $dir . DIRECTORY_SEPARATOR . '.htaccess';
         if (!is_file($ht) && !is_link($ht)) {
@@ -523,11 +565,13 @@ final class Support
                 . "<IfModule !mod_authz_core.c>\n    Deny from all\n</IfModule>\n";
             @file_put_contents($ht, $rules, LOCK_EX);
             @chmod($ht, 0644);
+            self::preserveParentOwnershipIfRoot($ht, $dir);
         }
         $idx = $dir . DIRECTORY_SEPARATOR . 'index.php';
         if (!is_file($idx) && !is_link($idx)) {
             @file_put_contents($idx, self::PHP_GUARD_PREFIX, LOCK_EX);
             @chmod($idx, 0644);
+            self::preserveParentOwnershipIfRoot($idx, $dir);
         }
     }
 
@@ -574,7 +618,28 @@ final class Support
         return $target;
     }
 
-    private static function ensurePrivateDir(string $dir): bool
+    private static function preserveParentOwnershipIfRoot(string $path, ?string $referencePath = null): void
+    {
+        if (DIRECTORY_SEPARATOR !== '/' || !function_exists('posix_geteuid') || posix_geteuid() !== 0) {
+            return;
+        }
+        if (is_link($path)) {
+            return;
+        }
+        $ref = $referencePath !== null && file_exists($referencePath) && !is_link($referencePath)
+            ? $referencePath
+            : dirname($path);
+        $uid = @fileowner($ref);
+        $gid = @filegroup($ref);
+        if (is_int($uid) && $uid > 0) {
+            @chown($path, $uid);
+        }
+        if (is_int($gid) && $gid >= 0) {
+            @chgrp($path, $gid);
+        }
+    }
+
+    private static function ensurePrivateDir(string $dir, bool $allowRootOnForeignOwned = false): bool
     {
         if (is_link($dir)) {
             return false;
@@ -597,9 +662,13 @@ final class Support
             return false;
         }
         if (DIRECTORY_SEPARATOR === '/') {
+            if (!$wasExisting && $allowRootOnForeignOwned) {
+                self::preserveParentOwnershipIfRoot($real, dirname($real));
+            }
             if (function_exists('posix_geteuid')) {
+                $euid = posix_geteuid();
                 $owner = @fileowner($real);
-                if (is_int($owner) && $owner !== posix_geteuid()) {
+                if (is_int($owner) && $owner !== $euid && !($allowRootOnForeignOwned && $euid === 0)) {
                     return false;
                 }
             }
@@ -634,6 +703,8 @@ final class Support
             return false;
         }
         @chmod($tmp, $mode);
+        $ref = file_exists($path) && !is_link($path) ? $path : $dir;
+        self::preserveParentOwnershipIfRoot($tmp, $ref);
         clearstatcache(true, $tmp);
         if (!@rename($tmp, $path)) {
             @unlink($tmp);
@@ -1146,6 +1217,7 @@ final class Support
             return '';
         }
         @chmod($tmp, 0600);
+        self::preserveParentOwnershipIfRoot($tmp, dirname($keyFile));
         clearstatcache(true, $tmp);
         if (self::readProtectedMasterKeyFile($tmp) === '') {
             @unlink($tmp);

@@ -599,6 +599,33 @@ final class AdminActionAndMigrationTest extends TypechoSqliteTestCase
         );
     }
 
+    public function testCorruptOrUnreadableAnchorNeverOverwritesOrSplitsDir(): void
+    {
+        $anchorSandbox = $this->sandbox . '/anchor-fail-closed';
+        mkdir($anchorSandbox . '/usr', 0755, true);
+        $anchorPath = $anchorSandbox . '/usr/.securitykit-anchor.php';
+        $sentinel = "<?php http_response_code(403); exit; ?>\n{corrupt-anchor";
+        file_put_contents($anchorPath, $sentinel);
+
+        $origTemp = $this->sandbox . '/anchor-fallback-tmp';
+        mkdir($origTemp, 0700, true);
+        Support::setRootDirOverride($anchorSandbox);
+        Support::setPersistentDirOverride(null);
+        Support::setBaseDirOverride(null);
+
+        try {
+            $resolved = Support::persistentPrivateDir();
+            $this->assertTrue(Support::isPersistentDirDegraded());
+            $this->assertNotSame('', $resolved);
+            $this->assertSame($sentinel, file_get_contents($anchorPath));
+            $this->assertSame([], glob($anchorSandbox . '/usr/securitykit-*') ?: []);
+        } finally {
+            Support::setRootDirOverride($this->sandbox);
+            Support::setPersistentDirOverride($this->sandbox . '/usr/securitykit-persist');
+            Support::setBaseDirOverride($this->sandbox . '/priv');
+        }
+    }
+
     /**
      * @param array<int, array{key: string, label: string, status: string, detail: string}> $items
      */
