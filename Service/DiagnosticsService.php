@@ -78,9 +78,20 @@ final class DiagnosticsService
             'detail' => $keyLabelMap[$ring['source']] ?? $ring['source']
         ];
 
-        // 3b. Legacy v1.0.0 TOTP secret / recovery code migration state
+        // 3b. Legacy v1.0.0 TOTP secret / recovery code migration state & real decryption probe
         $legacyStats = TotpService::countLegacySecretsOrCodes($db);
-        if ($legacyStats['legacySecrets'] > 0) {
+        $readCheck = TotpService::verifyConfiguredSecretsReadable($db);
+        if ($readCheck['unreadable'] > 0) {
+            $items[] = [
+                'key' => 'totp_migration',
+                'label' => '2FA 密钥可读性校验',
+                'status' => 'error',
+                'detail' =>
+                    '严重警告：检测到 '
+                        . $readCheck['unreadable']
+                        . ' 个已绑定 2FA 密钥无法用当前密钥环解密（请勿重启登录，先核查私有目录或通过 .securitykit-reset-2fa 重置）'
+            ];
+        } elseif ($legacyStats['legacySecrets'] > 0) {
             $items[] = [
                 'key' => 'totp_migration',
                 'label' => '旧版 2FA 密钥迁移',

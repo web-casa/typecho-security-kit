@@ -462,9 +462,14 @@ include 'menu.php';
                                                     <button type="submit" class="btn btn-xs">加白规则</button>
                                                 </form>
                                             <?php endif; ?>
-                                            <?php if (($ev['request_uri'] ?? '') !== '' && Support::startsWith((string) $ev['request_uri'], '/')) : ?>
-                                                <form method="post" action="<?php echo Support::escHtml($security->getIndex($actionBase . 'allow_path')); ?>" style="display:inline;">
-                                                    <input type="hidden" name="path" value="<?php echo Support::escHtml((string) $ev['request_uri']); ?>">
+                                            <?php
+                                            $rawEvUri = (string) ($ev['request_uri'] ?? '');
+                                            $qPosEv = strpos($rawEvUri, '?');
+                                            $evPathOnly = $qPosEv !== false ? substr($rawEvUri, 0, $qPosEv) : $rawEvUri;
+                                            if ($evPathOnly !== '' && Support::startsWith($evPathOnly, '/') && rtrim($evPathOnly, '/') !== '') :
+                                                ?>
+                                                <form method="post" action="<?php echo Support::escHtml($security->getIndex($actionBase . 'allow_path')); ?>" style="display:inline;" onsubmit="return confirm('确认将路径 <?php echo Support::escHtml($evPathOnly); ?> 加入 WAF 白名单？');">
+                                                    <input type="hidden" name="path" value="<?php echo Support::escHtml($evPathOnly); ?>">
                                                     <button type="submit" class="btn btn-xs">加白路径</button>
                                                 </form>
                                             <?php endif; ?>

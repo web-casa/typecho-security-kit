@@ -158,7 +158,15 @@ class Plugin implements PluginInterface
                 ConfigManager::savePreviousBackup($existing);
             }
             if ((string) ($normalized['customPrivateDir'] ?? '') !== (string) ($existing['customPrivateDir'] ?? '')) {
-                Support::persistCustomPrivateDirAnchor((string) $normalized['customPrivateDir']);
+                $switchRes = Support::switchCustomPrivateDir(
+                    (string) ($existing['customPrivateDir'] ?? ''),
+                    (string) ($normalized['customPrivateDir'] ?? '')
+                );
+                if (!$switchRes['ok']) {
+                    Notice::alloc()->set($switchRes['message'], 'error');
+
+                    return;
+                }
             }
             ConfigManager::save($normalized);
             IpListService::invalidateAndSync($normalized);

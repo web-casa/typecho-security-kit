@@ -191,10 +191,13 @@ final class Support
 
     public static function redactSecretText(string $text): string
     {
+        // Strip ANSI OSC/CSI escape sequences and non-printable control chars first.
+        $noAnsi = (string) preg_replace('/\x1b\][^\x07]*(?:\x07|\x1b\\\\)|\x1b\[[0-?]*[ -\/]*[@-~]/', '', $text);
+        $noCtrl = (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $noAnsi);
         $clean = (string) preg_replace(
             '/(password|passwd|secret|token|apikey|api_key|smtppass|authcode|authorization|bearer)([=:\s]+)[^\s,;}"\']+/i',
             '$1$2[REDACTED]',
-            $text
+            $noCtrl
         );
 
         return self::truncateBytes($clean, 240);
@@ -312,16 +315,136 @@ final class Support
         return self::writeProtectedJsonFile($anchorPath, ['dir' => $dir, 'custom' => $clean], 0600);
     }
 
+    /**
+     * Safely migrates master-key.php and keyring.php before switching customPrivateDir anchor.
+     * Refuses to switch if the destination directory cannot be validated/written.
+     *
+     * @return array{ok: bool, message: string}
+     */
+    public static function switchCustomPrivateDir(string $oldCustom, string $newCustom): array
+    {
+        $oldClean = self::trim($oldCustom);
+        $newClean = self::trim($newCustom);
+        if ($oldClean === $newClean) {
+            return ['ok' => true, 'message' => 'ok'];
+        }
+
+        $oldDir = self::persistentPrivateDir('', $oldClean);
+        if ($newClean !== '') {
+            if (!self::isAbsolutePath($newClean) || is_link($newClean)) {
+                return ['ok' => false, 'message' => '自定义私有目录必须为非符号链接的绝对路径。'];
+            }
+            if (!self::ensurePrivateDir($newClean)) {
+                return [
+                    'ok' => false,
+                    'message' => '无法创建或安全校验目标私有目录，请检查权限与归属（拒绝复用非空业务目录）。'
+                ];
+            }
+            self::hardenWebProtectedDir($newClean);
+            $newDir = rtrim($newClean, '/\\');
+        } else {
+            // Returning to default usr/securitykit-<anchor> dir.
+            $anchorInfo = self::readAnchorInfo();
+            $usrDir = self::siteRootDir() . DIRECTORY_SEPARATOR . 'usr';
+            if ($anchorInfo['dir'] !== '' && is_dir($usrDir) && !is_link($usrDir)) {
+                $newDir = $usrDir . DIRECTORY_SEPARATOR . $anchorInfo['dir'];
+            } else {
+                $newDir = self::resolvePersistentBase('');
+            }
+            if ($newDir === '' || !self::ensurePrivateDir($newDir)) {
+                return ['ok' => false, 'message' => '无法准备默认持久化目录，已取消切换。'];
+            }
+            self::hardenWebProtectedDir($newDir);
+        }
+
+        if ($oldDir !== '' && $oldDir !== $newDir) {
+            $oldKeyFile = $oldDir . DIRECTORY_SEPARATOR . 'master-key.php';
+            $newKeyFile = $newDir . DIRECTORY_SEPARATOR . 'master-key.php';
+            $oldKey = self::readProtectedMasterKeyFile($oldKeyFile);
+            if ($oldKey !== '') {
+                if (!is_file($newKeyFile)) {
+                    $keyContent = self::PHP_GUARD_PREFIX . bin2hex($oldKey) . "\n";
+                    if (!self::atomicWriteFile($newKeyFile, $keyContent, 0600)) {
+                        return ['ok' => false, 'message' => '迁移主密钥至目标私有目录失败，已中止切换。'];
+                    }
+                } else {
+                    $existingNewKey = self::readProtectedMasterKeyFile($newKeyFile);
+                    if ($existingNewKey !== '' && $existingNewKey !== $oldKey) {
+                        self::recordKeyringEntry($newDir, bin2hex($oldKey), '');
+                    }
+                }
+                self::recordKeyringEntry($newDir, bin2hex($oldKey), '');
+            }
+            $oldRing = self::readKeyringFile($oldDir);
+            foreach ($oldRing['keys'] as $kh) {
+                self::recordKeyringEntry($newDir, $kh, '');
+            }
+            foreach ($oldRing['legacyCfgHashes'] as $ch) {
+                self::recordKeyringEntry($newDir, '', $ch);
+            }
+        }
+
+        if (!self::persistCustomPrivateDirAnchor($newClean)) {
+            return ['ok' => false, 'message' => '更新私有目录锚点文件失败，已中止切换。'];
+        }
+
+        return ['ok' => true, 'message' => 'ok'];
+    }
+
+    public static function isAbsolutePath(string $path): bool
+    {
+        if ($path === '') {
+            return false;
+        }
+        if ($path[0] === '/') {
+            return true;
+        }
+
+        return preg_match('/^[A-Za-z]:[\\\\\/]/', $path) === 1;
+    }
+
+    /**
+     * @return array{dir: string, custom: string}
+     */
+    private static function readAnchorInfo(): array
+    {
+        $usrDir = self::siteRootDir() . DIRECTORY_SEPARATOR . 'usr';
+        if (!is_dir($usrDir) || is_link($usrDir)) {
+            return ['dir' => '', 'custom' => ''];
+        }
+        $anchor = self::readProtectedJsonFile($usrDir . DIRECTORY_SEPARATOR . '.securitykit-anchor.php');
+        if (!is_array($anchor)) {
+            return ['dir' => '', 'custom' => ''];
+        }
+        $dir = isset($anchor['dir']) && is_string($anchor['dir']) ? basename(self::trim($anchor['dir'])) : '';
+        $custom = isset($anchor['custom']) && is_string($anchor['custom']) ? self::trim($anchor['custom']) : '';
+
+        return [
+            'dir' => preg_match('/^securitykit-[a-f0-9]{16,32}$/', $dir) === 1 ? $dir : '',
+            'custom' => $custom
+        ];
+    }
+
     private static function resolvePersistentBase(?string $customDir = null): string
     {
         $envDir = getenv('SECURITYKIT_PRIVATE_DIR');
-        if (is_string($envDir) && self::trim($envDir) !== '' && !is_link(self::trim($envDir))) {
+        if (
+            is_string($envDir)
+            && self::trim($envDir) !== ''
+            && self::isAbsolutePath(self::trim($envDir))
+            && !is_link(self::trim($envDir))
+        ) {
             $cand = rtrim(self::trim($envDir), '/\\');
             if (self::ensurePrivateDir($cand)) {
                 return $cand;
             }
         }
-        if ($customDir !== null && self::trim($customDir) !== '' && !is_link(self::trim($customDir))) {
+        if (
+            $customDir !== null
+            && self::trim($customDir) !== ''
+            && self::isAbsolutePath(self::trim($customDir))
+            && !is_link(self::trim($customDir))
+        ) {
             $cand = rtrim(self::trim($customDir), '/\\');
             if (self::ensurePrivateDir($cand)) {
                 return $cand;
@@ -333,40 +456,65 @@ final class Support
             return '';
         }
         $anchorPath = $usrDir . DIRECTORY_SEPARATOR . '.securitykit-anchor.php';
-        $anchor = self::readProtectedJsonFile($anchorPath);
-        if (is_array($anchor)) {
-            $anchorCustom = isset($anchor['custom']) && is_string($anchor['custom'])
-                ? self::trim($anchor['custom'])
-                : '';
-            if ($anchorCustom !== '' && !is_link($anchorCustom) && self::ensurePrivateDir($anchorCustom)) {
-                return rtrim($anchorCustom, '/\\');
+        $anchorInfo = self::readAnchorInfo();
+        if ($anchorInfo['custom'] !== '' && self::isAbsolutePath($anchorInfo['custom'])) {
+            $cPath = rtrim($anchorInfo['custom'], '/\\');
+            if (!is_link($cPath) && self::ensurePrivateDir($cPath)) {
+                return $cPath;
             }
-            $anchorDir = isset($anchor['dir']) && is_string($anchor['dir']) ? basename(self::trim($anchor['dir'])) : '';
-            if (preg_match('/^securitykit-[a-f0-9]{16,32}$/', $anchorDir) === 1) {
-                $full = $usrDir . DIRECTORY_SEPARATOR . $anchorDir;
-                if (self::ensurePrivateDir($full)) {
-                    return $full;
-                }
+        }
+        if ($anchorInfo['dir'] !== '') {
+            $full = $usrDir . DIRECTORY_SEPARATOR . $anchorInfo['dir'];
+            if (self::ensurePrivateDir($full)) {
+                return $full;
             }
         }
 
         if (!is_writable($usrDir)) {
             return '';
         }
-        $dirName = 'securitykit-' . self::randomHex(12);
-        $full = $usrDir . DIRECTORY_SEPARATOR . $dirName;
-        if (!self::ensurePrivateDir($full)) {
-            return '';
-        }
-        self::writeProtectedJsonFile($anchorPath, ['dir' => $dirName, 'custom' => ''], 0600);
 
-        return $full;
+        // Cross-process exclusive lock prevents concurrent first-run requests from generating divergent master keys.
+        $lockPath = $usrDir . DIRECTORY_SEPARATOR . '.securitykit-anchor.lock';
+        $fp = !is_link($lockPath) ? @fopen($lockPath, 'c+') : false;
+        if (is_resource($fp)) {
+            @flock($fp, LOCK_EX);
+        }
+        try {
+            $recheck = self::readAnchorInfo();
+            if ($recheck['dir'] !== '') {
+                $full = $usrDir . DIRECTORY_SEPARATOR . $recheck['dir'];
+                if (self::ensurePrivateDir($full)) {
+                    return $full;
+                }
+            }
+            $dirName = 'securitykit-' . self::randomHex(12);
+            $full = $usrDir . DIRECTORY_SEPARATOR . $dirName;
+            if (!self::ensurePrivateDir($full)) {
+                return '';
+            }
+            if (!self::writeProtectedJsonFile($anchorPath, ['dir' => $dirName, 'custom' => ''], 0600)) {
+                return '';
+            }
+
+            return $full;
+        } finally {
+            if (is_resource($fp)) {
+                @flock($fp, LOCK_UN);
+                @fclose($fp);
+            }
+        }
     }
 
     private static function hardenWebProtectedDir(string $dir): void
     {
         if (is_link($dir) || !is_dir($dir)) {
             return;
+        }
+        $marker = $dir . DIRECTORY_SEPARATOR . '.securitykit-dir';
+        if (!is_file($marker) && !is_link($marker)) {
+            @file_put_contents($marker, "securitykit-private\n", LOCK_EX);
+            @chmod($marker, 0600);
         }
         $ht = $dir . DIRECTORY_SEPARATOR . '.htaccess';
         if (!is_file($ht) && !is_link($ht)) {
@@ -431,7 +579,8 @@ final class Support
         if (is_link($dir)) {
             return false;
         }
-        if (!is_dir($dir)) {
+        $wasExisting = is_dir($dir);
+        if (!$wasExisting) {
             if (!@mkdir($dir, 0700, true) && !is_dir($dir)) {
                 return false;
             }
@@ -441,6 +590,10 @@ final class Support
         }
         $real = realpath($dir);
         if ($real === false) {
+            return false;
+        }
+        // Refuse to chmod or drop .htaccess into an existing non-empty directory that doesn't belong to SecurityKit.
+        if ($wasExisting && !self::isOwnedOrEmptyPrivateDir($real)) {
             return false;
         }
         if (DIRECTORY_SEPARATOR === '/') {
@@ -490,6 +643,105 @@ final class Support
         clearstatcache(true, $path);
 
         return true;
+    }
+
+    private static function isOwnedOrEmptyPrivateDir(string $dir): bool
+    {
+        if (self::$baseDirOverride !== null && $dir === realpath(self::$baseDirOverride)) {
+            return true;
+        }
+        if (self::$persistentDirOverride !== null && $dir === realpath(self::$persistentDirOverride)) {
+            return true;
+        }
+        $base = basename($dir);
+        if (
+            self::startsWith($base, 'securitykit-')
+            || self::startsWith($base, 'typecho-sk-')
+            || $base === 'rl'
+            || $base === 'private'
+            || $base === 'tmp'
+        ) {
+            return true;
+        }
+        foreach (['.securitykit-dir', 'master-key.php', 'prepend-snapshot.php', 'keyring.php'] as $marker) {
+            if (is_file($dir . DIRECTORY_SEPARATOR . $marker)) {
+                return true;
+            }
+        }
+        $entries = @scandir($dir);
+        if (!is_array($entries)) {
+            return false;
+        }
+        foreach ($entries as $entry) {
+            if ($entry !== '.' && $entry !== '..') {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @return array{keys: array<int, string>, legacyCfgHashes: array<int, string>}
+     */
+    private static function readKeyringFile(string $dir): array
+    {
+        $raw = self::readProtectedJsonFile($dir . DIRECTORY_SEPARATOR . 'keyring.php');
+        $keys = [];
+        $legacy = [];
+        if (is_array($raw)) {
+            if (is_array($raw['keys'] ?? null)) {
+                foreach ($raw['keys'] as $kh) {
+                    if (is_string($kh) && preg_match('/^[a-f0-9]{64}$/i', $kh) === 1) {
+                        $keys[] = strtolower($kh);
+                    }
+                }
+            }
+            if (is_array($raw['legacyCfgHashes'] ?? null)) {
+                foreach ($raw['legacyCfgHashes'] as $ch) {
+                    if (is_string($ch) && preg_match('/^[a-f0-9]{64}$/i', $ch) === 1) {
+                        $legacy[] = strtolower($ch);
+                    }
+                }
+            }
+        }
+
+        return [
+            'keys' => array_values(array_unique($keys)),
+            'legacyCfgHashes' => array_values(array_unique($legacy))
+        ];
+    }
+
+    private static function recordKeyringEntry(string $dir, string $keyHex = '', string $cfgHashHex = ''): void
+    {
+        if ($dir === '' || !is_dir($dir) || is_link($dir) || !is_writable($dir)) {
+            return;
+        }
+        $ring = self::readKeyringFile($dir);
+        $changed = false;
+        if ($keyHex !== '' && preg_match('/^[a-f0-9]{64}$/i', $keyHex) === 1) {
+            $norm = strtolower($keyHex);
+            if (!in_array($norm, $ring['keys'], true)) {
+                $ring['keys'][] = $norm;
+                if (count($ring['keys']) > 8) {
+                    $ring['keys'] = array_slice($ring['keys'], -8);
+                }
+                $changed = true;
+            }
+        }
+        if ($cfgHashHex !== '' && preg_match('/^[a-f0-9]{64}$/i', $cfgHashHex) === 1) {
+            $normCfg = strtolower($cfgHashHex);
+            if (!in_array($normCfg, $ring['legacyCfgHashes'], true)) {
+                $ring['legacyCfgHashes'][] = $normCfg;
+                if (count($ring['legacyCfgHashes']) > 5) {
+                    $ring['legacyCfgHashes'] = array_slice($ring['legacyCfgHashes'], -5);
+                }
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            self::writeProtectedJsonFile($dir . DIRECTORY_SEPARATOR . 'keyring.php', $ring, 0600);
+        }
     }
 
     /**
@@ -575,7 +827,7 @@ final class Support
         if (!defined('__TYPECHO_ROOT_DIR__')) {
             $cfgPath = self::siteRootDir() . DIRECTORY_SEPARATOR . 'config.inc.php';
             if (is_file($cfgPath) && !is_link($cfgPath) && is_readable($cfgPath)) {
-                $code = (string) @file_get_contents($cfgPath, false, null, 0, 32768);
+                $code = (string) @file_get_contents($cfgPath, false, null, 0, 131072);
                 if (self::hasActiveBypassDefine($code)) {
                     return 'config_preload';
                 }
@@ -619,13 +871,20 @@ final class Support
     }
 
     /**
-     * Token-aware check for active `define('__SECURITYKIT_BYPASS__', true);` ignoring comments/strings.
+     * Context-aware lexical check for TOP-LEVEL active bypass declarations:
+     *   define('__SECURITYKIT_BYPASS__', true);   (optional trailing comma, \define, (true))
+     *   const __SECURITYKIT_BYPASS__ = true;
+     * Ignores comments, strings, conditional/function blocks ({ ... }), and member calls (->, ?->, ::).
      */
     public static function hasActiveBypassDefine(string $phpSource): bool
     {
         if (strpos($phpSource, '__SECURITYKIT_BYPASS__') === false) {
             return false;
         }
+        $fqConst = 'T_NAME_' . 'FULLY_QUALIFIED';
+        $nsConst = 'T_NULLSAFE_' . 'OBJECT_OPERATOR';
+        $tFullyQualified = defined($fqConst) ? (int) constant($fqConst) : -1;
+        $tNullsafe = defined($nsConst) ? (int) constant($nsConst) : -1;
         $tokens = @token_get_all($phpSource);
         $sig = [];
         foreach ($tokens as $tk) {
@@ -639,18 +898,84 @@ final class Support
             }
         }
         $n = count($sig);
-        for ($i = 0; ($i + 5) < $n; $i++) {
+        $braceDepth = 0;
+        for ($i = 0; $i < $n; $i++) {
+            $tokId = $sig[$i][0];
+            $tokText = $sig[$i][1];
+            if ($tokText === '{' || $tokId === T_CURLY_OPEN || $tokId === T_DOLLAR_OPEN_CURLY_BRACES) {
+                $braceDepth++;
+                continue;
+            }
+            if ($tokText === '}') {
+                $braceDepth = max(0, $braceDepth - 1);
+                continue;
+            }
+            if ($braceDepth !== 0) {
+                continue;
+            }
+
+            // Support top-level: const __SECURITYKIT_BYPASS__ = true;
             if (
-                $sig[$i][0] === T_STRING
-                && strtolower($sig[$i][1]) === 'define'
-                && $sig[$i + 1][1] === '('
-                && $sig[$i + 2][0] === T_CONSTANT_ENCAPSED_STRING
-                && trim($sig[$i + 2][1], "'\"") === '__SECURITYKIT_BYPASS__'
-                && $sig[$i + 3][1] === ','
-                && $sig[$i + 4][0] === T_STRING
-                && strtolower($sig[$i + 4][1]) === 'true'
-                && $sig[$i + 5][1] === ')'
+                $tokId === T_CONST
+                && ($i + 4) < $n
+                && $sig[$i + 1][0] === T_STRING
+                && $sig[$i + 1][1] === '__SECURITYKIT_BYPASS__'
+                && $sig[$i + 2][1] === '='
+                && $sig[$i + 3][0] === T_STRING
+                && strtolower($sig[$i + 3][1]) === 'true'
+                && $sig[$i + 4][1] === ';'
             ) {
+                return true;
+            }
+
+            // Support top-level: define('__SECURITYKIT_BYPASS__', true); or \define(..., (true),)
+            $isDefineTok =
+                $tokId === T_STRING && strtolower($tokText) === 'define'
+                || $tokId === $tFullyQualified && strtolower($tokText) === '\\define';
+            if (!$isDefineTok) {
+                continue;
+            }
+            $prevId = $i > 0 ? $sig[$i - 1][0] : 0;
+            if (
+                $prevId === T_OBJECT_OPERATOR
+                || $prevId === T_DOUBLE_COLON
+                || $prevId === T_FUNCTION
+                || $tNullsafe !== -1 && $prevId === $tNullsafe
+            ) {
+                continue;
+            }
+            if (($i + 5) >= $n || $sig[$i + 1][1] !== '(' || $sig[$i + 2][0] !== T_CONSTANT_ENCAPSED_STRING) {
+                continue;
+            }
+            $lit = $sig[$i + 2][1];
+            if (strlen($lit) < 2) {
+                continue;
+            }
+            $constName = substr($lit, 1, -1);
+            if ($constName !== '__SECURITYKIT_BYPASS__' || $sig[$i + 3][1] !== ',') {
+                continue;
+            }
+            $valIdx = $i + 4;
+            $openParens = 0;
+            while ($valIdx < $n && $sig[$valIdx][1] === '(') {
+                $openParens++;
+                $valIdx++;
+            }
+            if ($valIdx >= $n || $sig[$valIdx][0] !== T_STRING || strtolower($sig[$valIdx][1]) !== 'true') {
+                continue;
+            }
+            $afterIdx = $valIdx + 1;
+            while ($openParens > 0 && $afterIdx < $n && $sig[$afterIdx][1] === ')') {
+                $openParens--;
+                $afterIdx++;
+            }
+            if ($openParens !== 0) {
+                continue;
+            }
+            if ($afterIdx < $n && $sig[$afterIdx][1] === ',') {
+                $afterIdx++;
+            }
+            if ($afterIdx < $n && $sig[$afterIdx][1] === ')') {
                 return true;
             }
         }
@@ -659,7 +984,7 @@ final class Support
     }
 
     /**
-     * Returns primary independent 32-byte key + ordered legacy fallback candidates.
+     * Returns primary independent 32-byte key + ordered historical & legacy verification candidates.
      * Primary key NEVER hashes config.inc.php so normal maintenance / bypass toggling never breaks 2FA!
      *
      * @return array{primary: string, source: string, candidates: array<int, array{source: string, key: string}>}
@@ -681,6 +1006,12 @@ final class Support
         }
 
         $pDir = self::persistentPrivateDir('', $customDir);
+        $anchorInfo = self::readAnchorInfo();
+        $usrDir = self::siteRootDir() . DIRECTORY_SEPARATOR . 'usr';
+        $defaultAnchorDir = $anchorInfo['dir'] !== '' && is_dir($usrDir) && !is_link($usrDir)
+            ? $usrDir . DIRECTORY_SEPARATOR . $anchorInfo['dir']
+            : '';
+
         if ($pDir !== '') {
             $pKeyFile = $pDir . DIRECTORY_SEPARATOR . 'master-key.php';
             $pKey = self::getOrCreateProtectedKeyFile($pKeyFile);
@@ -693,12 +1024,43 @@ final class Support
                     'source' => self::$persistentDirDegraded ? 'temp_file' : 'persistent_file',
                     'key' => $pKey
                 ];
+                self::recordKeyringEntry($pDir, bin2hex($pKey), '');
             }
         }
 
-        // Legacy ephemeral key file check (from v1.0.0 unit test / fallback deployments).
+        // Include historical keys persisted in keyring.php and default anchor dir (survives customPrivateDir / degradation).
+        $ringDirs = array_values(array_unique(array_filter([
+            $pDir,
+            $defaultAnchorDir
+        ], static function (string $d): bool {
+            return $d !== '';
+        })));
+        foreach ($ringDirs as $rDir) {
+            $kr = self::readKeyringFile($rDir);
+            foreach ($kr['keys'] as $kh) {
+                $bin = hex2bin($kh);
+                if (is_string($bin) && strlen($bin) === 32) {
+                    $candidates[] = ['source' => 'keyring_history', 'key' => $bin];
+                }
+            }
+            if ($rDir !== $pDir) {
+                $dKey = self::readProtectedMasterKeyFile($rDir . DIRECTORY_SEPARATOR . 'master-key.php');
+                if ($dKey !== '') {
+                    $candidates[] = ['source' => 'anchor_dir_key', 'key' => $dKey];
+                }
+            }
+        }
+
+        // Include temporary fallback directory keys (both new master-key.php and legacy master.key).
         $tDir = self::privateDir();
         if ($tDir !== '' && $tDir !== $pDir) {
+            $tmpNew = $tDir . DIRECTORY_SEPARATOR . 'master-key.php';
+            if (is_file($tmpNew) && !is_link($tmpNew)) {
+                $tn = self::readProtectedMasterKeyFile($tmpNew);
+                if ($tn !== '') {
+                    $candidates[] = ['source' => 'temp_file', 'key' => $tn];
+                }
+            }
             $legacyTmp = $tDir . DIRECTORY_SEPARATOR . 'master.key';
             if (is_file($legacyTmp) && !is_link($legacyTmp)) {
                 $tk = self::readMasterKeyFile($legacyTmp);
@@ -712,12 +1074,24 @@ final class Support
             }
         }
 
-        // Legacy v1.0.0 fallback candidate ONLY (read/verify migration; never chosen as primary!).
+        // Persist and load legacy v1.0.0 config.inc.php hashes for read-only verification / recovery-code survival.
+        foreach ($ringDirs as $rDir) {
+            $kr = self::readKeyringFile($rDir);
+            foreach ($kr['legacyCfgHashes'] as $ch) {
+                $bin = hex2bin($ch);
+                if (is_string($bin) && strlen($bin) === 32) {
+                    $candidates[] = ['source' => 'legacy_config_hash', 'key' => $bin];
+                }
+            }
+        }
         $configPath = self::siteRootDir() . DIRECTORY_SEPARATOR . 'config.inc.php';
         if (is_file($configPath) && !is_link($configPath) && is_readable($configPath)) {
             $cfgHash = @hash_file('sha256', $configPath, true);
             if (is_string($cfgHash) && strlen($cfgHash) === 32) {
                 $candidates[] = ['source' => 'legacy_config_hash', 'key' => $cfgHash];
+                foreach ($ringDirs as $rDir) {
+                    self::recordKeyringEntry($rDir, '', bin2hex($cfgHash));
+                }
             }
         }
 
@@ -756,24 +1130,40 @@ final class Support
 
         $hex = self::randomHex(32);
         $content = self::PHP_GUARD_PREFIX . $hex . "\n";
-        $fp = @fopen($keyFile, 'xb');
-        if (is_resource($fp)) {
-            @fwrite($fp, $content);
-            @fflush($fp);
-            @fclose($fp);
-            @chmod($keyFile, 0600);
-            clearstatcache(true, $keyFile);
-            $bin = hex2bin($hex);
-            if (is_string($bin) && strlen($bin) === 32) {
-                return $bin;
-            }
-        } else {
+        $tmp = $keyFile . '.tmp.' . self::randomHex(6);
+        $fp = @fopen($tmp, 'xb');
+        if (!is_resource($fp)) {
             clearstatcache(true, $keyFile);
 
             return self::readProtectedMasterKeyFile($keyFile);
         }
+        $written = @fwrite($fp, $content);
+        $flushed = @fflush($fp);
+        @fclose($fp);
+        if ($written !== strlen($content) || !$flushed) {
+            @unlink($tmp);
 
-        return '';
+            return '';
+        }
+        @chmod($tmp, 0600);
+        clearstatcache(true, $tmp);
+        if (self::readProtectedMasterKeyFile($tmp) === '') {
+            @unlink($tmp);
+
+            return '';
+        }
+
+        // Publish exclusively so concurrent creators never overwrite an existing key file.
+        if (!@link($tmp, $keyFile)) {
+            clearstatcache(true, $keyFile);
+            if (!is_file($keyFile) && !is_link($keyFile)) {
+                @rename($tmp, $keyFile);
+            }
+        }
+        @unlink($tmp);
+        clearstatcache(true, $keyFile);
+
+        return self::readProtectedMasterKeyFile($keyFile);
     }
 
     private static function readProtectedMasterKeyFile(string $keyFile): string
@@ -829,7 +1219,21 @@ final class Support
     }
 
     /**
-     * Returns ordered derived keys (primary first, legacy candidates after) for seamless migration.
+     * Fail-closed key derivation strictly using the primary persistent master key (never legacy_config_hash or DB secret).
+     */
+    public static function derivePrimaryKey(string $purpose, ?Options $options = null): string
+    {
+        $ring = self::masterKeyRing();
+        if ($ring['primary'] === '') {
+            return '';
+        }
+        $siteSecret = self::resolveSiteSecret($options);
+
+        return hash_hmac('sha256', 'securitykit|' . $purpose . '|' . $siteSecret, $ring['primary'], true);
+    }
+
+    /**
+     * Returns ordered derived keys (primary first, legacy candidates after) for seamless verification/migration.
      *
      * @return array<int, array{source: string, key: string}>
      */
@@ -843,12 +1247,6 @@ final class Support
             $out[] = [
                 'source' => $cand['source'],
                 'key' => hash_hmac('sha256', 'securitykit|' . $purpose . '|' . $siteSecret, $cand['key'], true)
-            ];
-        }
-        if (count($out) === 0 && $siteSecret !== '') {
-            $out[] = [
-                'source' => 'site_secret_only',
-                'key' => hash_hmac('sha256', 'securitykit|' . $purpose . '|' . $siteSecret, $siteSecret, true)
             ];
         }
 

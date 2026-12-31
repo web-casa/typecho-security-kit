@@ -414,14 +414,48 @@ final class LoginGuard
     public static function isSafeRedirect(string $referer, string $siteUrl, string $adminUrl): bool
     {
         $ref = Support::trim($referer);
-        if ($ref === '') {
+        if ($ref === '' || preg_match('/[\r\n\0\\\\]/', $ref) === 1) {
             return false;
         }
-        if ($adminUrl !== '' && Support::startsWith($ref, $adminUrl)) {
-            return true;
+        // Safe relative path (must start with single '/').
+        if ($ref[0] === '/') {
+            return !isset($ref[1]) || $ref[1] !== '/';
         }
-        if ($siteUrl !== '' && Support::startsWith($ref, $siteUrl)) {
-            return true;
+
+        $refParts = parse_url($ref);
+        if (!is_array($refParts) || isset($refParts['user']) || isset($refParts['pass'])) {
+            return false;
+        }
+        $refScheme = isset($refParts['scheme']) ? strtolower((string) $refParts['scheme']) : '';
+        $refHost = isset($refParts['host']) ? strtolower((string) $refParts['host']) : '';
+        if ($refScheme !== 'http' && $refScheme !== 'https' || $refHost === '') {
+            return false;
+        }
+        $refPort = isset($refParts['port']) ? (int) $refParts['port'] : ($refScheme === 'https' ? 443 : 80);
+        $refPath = isset($refParts['path']) ? (string) $refParts['path'] : '/';
+
+        foreach ([$adminUrl, $siteUrl] as $base) {
+            $baseClean = Support::trim($base);
+            if ($baseClean === '') {
+                continue;
+            }
+            $baseParts = parse_url($baseClean);
+            if (!is_array($baseParts)) {
+                continue;
+            }
+            $bScheme = isset($baseParts['scheme']) ? strtolower((string) $baseParts['scheme']) : '';
+            $bHost = isset($baseParts['host']) ? strtolower((string) $baseParts['host']) : '';
+            if ($bScheme !== $refScheme || $bHost !== $refHost) {
+                continue;
+            }
+            $bPort = isset($baseParts['port']) ? (int) $baseParts['port'] : ($bScheme === 'https' ? 443 : 80);
+            if ($bPort !== $refPort) {
+                continue;
+            }
+            $bPath = isset($baseParts['path']) ? rtrim((string) $baseParts['path'], '/') : '';
+            if ($bPath === '' || $refPath === $bPath || Support::startsWith($refPath, $bPath . '/')) {
+                return true;
+            }
         }
 
         return false;

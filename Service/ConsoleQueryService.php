@@ -43,7 +43,7 @@ final class ConsoleQueryService
     ): array {
         $safeSize = max(1, min(200, $pageSize));
         $cleanType = $listType === 'block' || $listType === 'allow' ? $listType : '';
-        $cleanQ = Support::trim($searchQuery);
+        $cleanQ = Support::truncateBytes(Support::trim($searchQuery), 128);
 
         if ($cleanQ !== '' && self::hasLikeWildcard($cleanQ)) {
             $listQ = $db->select()->from('table.securitykit_bans');
@@ -109,7 +109,7 @@ final class ConsoleQueryService
         int $limit = IpListService::MAX_ENTRIES
     ): array {
         $cleanType = $listType === 'block' || $listType === 'allow' ? $listType : '';
-        $cleanQ = Support::trim($searchQuery);
+        $cleanQ = Support::truncateBytes(Support::trim($searchQuery), 128);
         $safeLimit = max(1, min(IpListService::MAX_ENTRIES, $limit));
 
         $query = $db->select()->from('table.securitykit_bans');
@@ -150,7 +150,7 @@ final class ConsoleQueryService
             $listQ = $db->select()->from('table.securitykit_events');
             self::applyEventStructuredFilters($listQ, $clean);
             /** @var array<int, array<string, mixed>> $candidates */
-            $candidates = $db->fetchAll($listQ->order('id', Db::SORT_DESC)->limit(10000));
+            $candidates = $db->fetchAll($listQ->order('id', Db::SORT_DESC)->limit(50000));
             $matched = self::filterRowsByLiteral($candidates, $clean['q'], [
                 'summary',
                 'ip',
@@ -228,7 +228,7 @@ final class ConsoleQueryService
         self::applyEventStructuredFilters($query, $clean);
         if ($clean['q'] !== '' && self::hasLikeWildcard($clean['q'])) {
             /** @var array<int, array<string, mixed>> $candidates */
-            $candidates = $db->fetchAll($query->order('id', Db::SORT_DESC)->limit(10000));
+            $candidates = $db->fetchAll($query->order('id', Db::SORT_DESC)->limit(50000));
 
             return array_slice(self::filterRowsByLiteral($candidates, $clean['q'], [
                 'summary',
@@ -260,7 +260,7 @@ final class ConsoleQueryService
      */
     private static function normalizeEventFilters(array $filters): array
     {
-        $q = Support::trim($filters['q'] ?? '');
+        $q = Support::truncateBytes(Support::trim($filters['q'] ?? ''), 128);
         $cat = Support::trim($filters['category'] ?? '');
         $sev = Support::trim($filters['severity'] ?? '');
         $act = Support::trim($filters['action_taken'] ?? '');

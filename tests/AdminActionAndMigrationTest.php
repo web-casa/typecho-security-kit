@@ -8,8 +8,11 @@ use TypechoPlugin\SecurityKit\Service\AuditLogger;
 use TypechoPlugin\SecurityKit\Service\ConfigManager;
 use TypechoPlugin\SecurityKit\Service\ConsoleQueryService;
 use TypechoPlugin\SecurityKit\Service\DiagnosticsService;
+use TypechoPlugin\SecurityKit\Service\IpListService;
+use TypechoPlugin\SecurityKit\Service\LoginGuard;
 use TypechoPlugin\SecurityKit\Service\Support;
 use TypechoPlugin\SecurityKit\Service\TotpService;
+use TypechoPlugin\SecurityKit\Service\WafEngine;
 use TypechoPlugin\SecurityKit\Tests\TestCase\TypechoSqliteTestCase;
 
 final class AdminActionAndMigrationTest extends TypechoSqliteTestCase
@@ -447,6 +450,153 @@ final class AdminActionAndMigrationTest extends TypechoSqliteTestCase
         // self_heal runs cleanly (302 redirect back to diagnostics).
         $heal = $this->runRunner($runner, $coreRoot, $pluginRoot, 'self_heal', 'administrator');
         $this->assertSame(302, $this->parseMeta($heal)['status']);
+    }
+
+    public function testCrossReviewHardeningRegressions(): void
+    {
+        // 1. hasActiveBypassDefine ignores conditional/function blocks & member calls, supports \define & const.
+        $this->assertFalse(Support::hasActiveBypassDefine(
+            "<?php\nif (false) { define('__SECURITYKIT_BYPASS__', true); }\n"
+        ));
+        $this->assertFalse(Support::hasActiveBypassDefine(
+            "<?php\nfunction f() { define('__SECURITYKIT_BYPASS__', true); }\n"
+        ));
+        $this->assertFalse(Support::hasActiveBypassDefine("<?php\n\$o->define('__SECURITYKIT_BYPASS__', true);\n"));
+        $this->assertTrue(Support::hasActiveBypassDefine("<?php\n\\define('__SECURITYKIT_BYPASS__', (true),);\n"));
+        $this->assertTrue(Support::hasActiveBypassDefine("<?php\nconst __SECURITYKIT_BYPASS__ = true;\n"));
+
+        // 2. isSafeRedirect rejects userinfo @evil.com & suffix domain .evil.com, allows safe relative & exact origin.
+        $this->assertFalse(LoginGuard::isSafeRedirect(
+            'https://example.com@evil.com/admin/',
+            'https://example.com',
+            'https://example.com/admin/'
+        ));
+        $this->assertFalse(LoginGuard::isSafeRedirect(
+            'https://example.com.evil.com/admin/',
+            'https://example.com',
+            'https://example.com/admin/'
+        ));
+        $this->assertFalse(LoginGuard::isSafeRedirect(
+            '//evil.com/phish',
+            'https://example.com',
+            'https://example.com/admin/'
+        ));
+        $this->assertTrue(LoginGuard::isSafeRedirect(
+            '/admin/extending.php',
+            'https://example.com',
+            'https://example.com/admin/'
+        ));
+        $this->assertTrue(LoginGuard::isSafeRedirect(
+            'https://example.com/admin/options-general.php',
+            'https://example.com',
+            'https://example.com/admin/'
+        ));
+
+        // 3. isPathAllowlisted ignores bare '/' and enforces segment boundary.
+        $this->assertFalse(WafEngine::isPathAllowlisted('/archives/1/', ['/']));
+        $this->assertFalse(WafEngine::isPathAllowlisted('/foobar', ['/foo']));
+        $this->assertTrue(WafEngine::isPathAllowlisted('/foo/bar', ['/foo']));
+        $this->assertTrue(WafEngine::isPathAllowlisted('/foo', ['/foo']));
+
+        // 4. ConfigManager validates wafAllowPaths, customPrivateDir, and redacts webhookUrl on default export.
+        $badCfg = ConfigManager::defaults();
+        $badCfg['wafAllowPaths'] = "/\n/ok/../bad";
+        $badCfg['customPrivateDir'] = 'relative/dir';
+        $badCfg['webhookUrl'] = 'https://hooks.example.com/bot?access_token=tok123';
+        $errs = ConfigManager::validate($badCfg);
+        $this->assertGreaterThanOrEqual(3, count($errs));
+        $redacted = ConfigManager::exportConfig($badCfg, false);
+        $this->assertIsArray($redacted['config']);
+        $this->assertSame('', $redacted['config']['webhookUrl']);
+
+        // 5. Keyring persists legacy v1 config.inc.php hash so pre-upgrade recovery codes survive config.inc.php edit.
+        $uid = $this->seedUser('rclegacy', 'StrongPass#123');
+        $siteSecret = 'unit-test-site-secret-1234567890';
+        $cfgHashBin = hash_file('sha256', $this->sandbox . '/config.inc.php', true);
+        $this->assertIsString($cfgHashBin);
+        $rawRc = 'AABBCCDDEE';
+        $legacyMacKey = hash_hmac('sha256', 'securitykit|totp_recovery|' . $siteSecret, $cfgHashBin, true);
+        $rcDigest = hash_hmac('sha256', $uid . '|' . $rawRc, $legacyMacKey);
+        $this->db->query($this->db
+            ->insert('table.securitykit_states')
+            ->rows([
+                'state_key' => 'totp_cfg:' . $uid,
+                'category' => 'totp_cfg',
+                'owner_uid' => $uid,
+                'step_counter' => 0,
+                'payload' => TotpService::encryptSecret(TotpService::generateSecret(20)),
+                'expires_at' => 0,
+                'created_at' => time()
+            ]));
+        $this->db->query($this->db
+            ->insert('table.securitykit_states')
+            ->rows([
+                'state_key' => 'recovery:' . $uid . ':' . substr($rcDigest, 0, 48),
+                'category' => 'totp_recovery',
+                'owner_uid' => $uid,
+                'step_counter' => 0,
+                'payload' => 'unused',
+                'expires_at' => 0,
+                'created_at' => time()
+            ]));
+        // Trigger keyring persistence BEFORE modifying config.inc.php.
+        Support::masterKeyRing();
+        file_put_contents($this->sandbox . '/config.inc.php', "<?php\n\$db = 'modified-after-upgrade';\n");
+        $rcCheck = TotpService::verifyAndConsume($uid, 'AABBC-CDDEE', $this->db);
+        $this->assertTrue($rcCheck['ok']);
+        $this->assertTrue($rcCheck['usedRecovery']);
+
+        // 6. switchCustomPrivateDir migrates master-key.php & keyring.php seamlessly so v2 TOTP remains readable.
+        $secret = TotpService::generateSecret(20);
+        $uid2 = $this->seedUser('dirswitch', 'StrongPass#123');
+        $this->assertTrue(TotpService::enableForUser($uid2, $secret, $this->db)['ok']);
+        $oldPriv = $this->sandbox . '/usr/securitykit-persist';
+        $newPriv = $this->sandbox . '/custom-priv-new';
+        Support::setPersistentDirOverride(null);
+        Support::setBaseDirOverride(null);
+        $sw = Support::switchCustomPrivateDir($oldPriv, $newPriv);
+        $this->assertTrue($sw['ok']);
+        $this->assertFileExists($newPriv . '/master-key.php');
+        Support::setPersistentDirOverride($newPriv);
+        $verify = TotpService::verifyAndConsume(
+            $uid2,
+            TotpService::computeCode($secret, 1700000100),
+            $this->db,
+            null,
+            1700000100
+        );
+        $this->assertTrue($verify['ok']);
+
+        // 7. DB failure during syncPrependSnapshot never overwrites an existing valid snapshot.
+        $cfgSnap = ConfigManager::defaults();
+        $cfgSnap['prependMode'] = '1';
+        $this->db->query($this->db
+            ->insert('table.securitykit_bans')
+            ->rows([
+                'ip_cidr' => '198.51.100.222',
+                'list_type' => 'block',
+                'source' => 'manual',
+                'reason' => 'keep me',
+                'hit_count' => 0,
+                'expires_at' => 0,
+                'created_at' => time()
+            ]));
+        $this->assertTrue(ConfigManager::syncPrependSnapshot($cfgSnap, $this->db));
+        $this->db->query('DROP TABLE typecho_securitykit_bans');
+        $this->assertFalse(ConfigManager::syncPrependSnapshot($cfgSnap, $this->db));
+        $snapAfter = ConfigManager::readPrependSnapshot();
+        $this->assertIsArray($snapAfter);
+        $this->assertSame(
+            'block',
+            IpListService::evaluateCompiled('198.51.100.222', IpListService::fromSnapshot($snapAfter))['decision']
+        );
+
+        // 8. redactSecretText strips ANSI escape sequences.
+        $this->assertStringNotContainsString("\x1b", Support::redactSecretText("err \x1b[31mboom\x1b[0m password=xyz"));
+        $this->assertStringContainsString(
+            '[REDACTED]',
+            Support::redactSecretText("err \x1b[31mboom\x1b[0m password=xyz")
+        );
     }
 
     /**

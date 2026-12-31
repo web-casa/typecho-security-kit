@@ -402,7 +402,15 @@ final class WafEngine
         $path = $qPos !== false ? substr($decodedUri, 0, $qPos) : $decodedUri;
         foreach ($allowPaths as $prefix) {
             $clean = Support::trim($prefix);
-            if ($clean !== '' && Support::startsWith($path, $clean)) {
+            if ($clean === '' || $clean[0] !== '/') {
+                continue;
+            }
+            $base = rtrim($clean, '/');
+            // Never allow bare '/' to silently disable the entire WAF.
+            if ($base === '') {
+                continue;
+            }
+            if ($path === $clean || $path === $base || Support::startsWith($path, $base . '/')) {
                 return true;
             }
         }

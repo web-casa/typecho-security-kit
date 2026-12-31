@@ -293,8 +293,14 @@ final class AdminAction extends Base implements ActionInterface
         $rawPath = Support::trim((string) ($this->request->get('path') ?? ''));
         $qPos = strpos($rawPath, '?');
         $path = $qPos !== false ? substr($rawPath, 0, $qPos) : $rawPath;
-        if ($path === '' || $path[0] !== '/') {
-            $this->redirectPanel('firewall', '路径必须以 / 开头。', 'error');
+        if (
+            $path === ''
+            || $path[0] !== '/'
+            || rtrim($path, '/') === ''
+            || strpos($path, '..') !== false
+            || preg_match('/[\r\n\0]/', $path) === 1
+        ) {
+            $this->redirectPanel('firewall', '路径无效：不能为根路径 /，必须以 / 开头且不含 ..。', 'error');
 
             return;
         }
@@ -772,10 +778,18 @@ final class AdminAction extends Base implements ActionInterface
             return;
         }
 
-        ConfigManager::savePreviousBackup($cfg, $this->db);
         if ((string) ($normalized['customPrivateDir'] ?? '') !== (string) ($cfg['customPrivateDir'] ?? '')) {
-            Support::persistCustomPrivateDirAnchor((string) $normalized['customPrivateDir']);
+            $switchRes = Support::switchCustomPrivateDir(
+                (string) ($cfg['customPrivateDir'] ?? ''),
+                (string) ($normalized['customPrivateDir'] ?? '')
+            );
+            if (!$switchRes['ok']) {
+                $this->redirectPanel('diagnostics', $switchRes['message'], 'error');
+
+                return;
+            }
         }
+        ConfigManager::savePreviousBackup($cfg, $this->db);
         ConfigManager::save($normalized, $this->db);
         IpListService::invalidateAndSync($normalized, $this->db);
         AuditLogger::log(
@@ -804,10 +818,18 @@ final class AdminAction extends Base implements ActionInterface
 
             return;
         }
-        ConfigManager::savePreviousBackup($cfg, $this->db);
         if ((string) ($prev['customPrivateDir'] ?? '') !== (string) ($cfg['customPrivateDir'] ?? '')) {
-            Support::persistCustomPrivateDirAnchor((string) $prev['customPrivateDir']);
+            $switchRes = Support::switchCustomPrivateDir(
+                (string) ($cfg['customPrivateDir'] ?? ''),
+                (string) ($prev['customPrivateDir'] ?? '')
+            );
+            if (!$switchRes['ok']) {
+                $this->redirectPanel('diagnostics', $switchRes['message'], 'error');
+
+                return;
+            }
         }
+        ConfigManager::savePreviousBackup($cfg, $this->db);
         ConfigManager::save($prev, $this->db);
         IpListService::invalidateAndSync($prev, $this->db);
         AuditLogger::log(
@@ -830,7 +852,11 @@ final class AdminAction extends Base implements ActionInterface
     private static function csvCell(string $value): string
     {
         $clean = str_replace(["\r", "\n"], ' ', $value);
-        if ($clean !== '' && strpos("=+-@\t", $clean[0]) !== false) {
+        $trimmed = ltrim($clean, " \t");
+        if (
+            $clean !== '' && strpos("=+-@\t", $clean[0]) !== false
+            || $trimmed !== '' && strpos('=+-@', $trimmed[0]) !== false
+        ) {
             $clean = "'" . $clean;
         }
 

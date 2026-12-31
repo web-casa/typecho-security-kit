@@ -47,13 +47,15 @@ final class IpListService
     /**
      * Loads and compiles active allow/block entries from DB.
      *
+     * @param-out bool $ok
      * @return array{allowExact: array<string, int>, allowCidrs: array<int, array{cidr: string, exp: int}>, blockExact: array<string, array{exp: int, id: int}>, blockCidrs: array<int, array{cidr: string, exp: int, id: int}>, generatedAt: int}
      */
-    public static function compileFromDb(?Db $db = null, ?int $now = null): array
+    public static function compileFromDb(?Db $db = null, ?int $now = null, ?bool &$ok = null): array
     {
         $ts = $now ?? time();
         $out = self::emptyList();
         $out['generatedAt'] = $ts;
+        $ok = false;
 
         try {
             $dbInstance = $db ?? Db::get();
@@ -95,6 +97,7 @@ final class IpListService
                     }
                 }
             }
+            $ok = true;
         } catch (\Throwable $e) {
             Support::recordDegradation('iplist_compile', $e->getMessage());
         }
@@ -106,7 +109,7 @@ final class IpListService
      * Loads the compiled IP list with zero DB queries on hot requests via:
      *  1) Request-local static memo
      *  2) CacheKit (securitykit_iplist)
-     *  3) DB compile -> backfill CacheKit
+     *  3) DB compile -> backfill CacheKit (never caches empty list on DB error!)
      *
      * @return array{allowExact: array<string, int>, allowCidrs: array<int, array{cidr: string, exp: int}>, blockExact: array<string, array{exp: int, id: int}>, blockCidrs: array<int, array{cidr: string, exp: int, id: int}>, generatedAt: int}
      */
@@ -127,8 +130,17 @@ final class IpListService
             }
         }
 
-        $compiled = self::compileFromDb($db, $now);
-        if ($db === null) {
+        $compileOk = false;
+        $compiled = self::compileFromDb($db, $now, $compileOk);
+        if (!$compileOk && $db === null) {
+            $snap = ConfigManager::readPrependSnapshot();
+            if (is_array($snap)) {
+                return self::fromSnapshot($snap);
+            }
+
+            return $compiled;
+        }
+        if ($compileOk && $db === null) {
             self::$requestCache = $compiled;
             CacheKitBridge::set(CacheKitBridge::GROUP_IPLIST, self::CACHE_KEY, $compiled, self::CACHE_TTL);
         }

@@ -255,6 +255,15 @@ final class TotpService
                 ->where('owner_uid = ?', $uid)
         );
         $codes = self::insertNewRecoveryCodes($uid, $dbInstance, $options, $now);
+        if (count($codes) === 0) {
+            return [
+                'ok' => false,
+                'recoveryCodes' => [],
+                'message' => '无法获取持久化独立主密钥生成恢复码，请检查私有目录权限。'
+            ];
+        }
+        // Revoke existing trusted devices whenever TOTP binding is created or replaced.
+        self::revokeAllDevices($uid, $dbInstance);
 
         return [
             'ok' => true,
@@ -363,8 +372,8 @@ final class TotpService
     }
 
     /**
-     * Proactively re-encrypts any legacy v1 TOTP secrets (missing v2: prefix) into persistent v2
-     * format while the original config.inc.php is still intact. Safe to run once per admin request.
+     * Proactively re-encrypts ALL legacy v1 TOTP secrets (missing v2: prefix) into persistent v2
+     * format using cursor pagination and CAS UPDATE so concurrent re-binds are never overwritten.
      */
     public static function migrateLegacySecrets(?Db $db = null, ?Options $options = null): int
     {
@@ -382,37 +391,53 @@ final class TotpService
         $unreadable = 0;
         try {
             $dbInstance = $db ?? Db::get();
-            $rows = $dbInstance->fetchAll(
-                $dbInstance
+            $lastKey = '';
+            for ($batch = 0; $batch < 50; $batch++) {
+                $q = $dbInstance
                     ->select('state_key', 'payload')
                     ->from('table.securitykit_states')
-                    ->where('category = ?', 'totp_cfg')
-                    ->limit(100)
-            );
-            foreach ($rows as $row) {
-                $stateKey = (string) ($row['state_key'] ?? '');
-                $payload = (string) ($row['payload'] ?? '');
-                if ($stateKey === '' || $payload === '' || Support::startsWith($payload, 'v2:')) {
-                    continue;
+                    ->where('category = ?', 'totp_cfg');
+                if ($lastKey !== '') {
+                    $q->where('state_key > ?', $lastKey);
                 }
-                $usedLegacy = false;
-                $secret = self::decryptSecret($payload, $options, $usedLegacy);
-                if ($secret === '') {
-                    $unreadable++;
-                    continue;
+                $rows = $dbInstance->fetchAll($q->order('state_key', Db::SORT_ASC)->limit(100));
+                if (count($rows) === 0) {
+                    break;
                 }
-                $reEncrypted = self::encryptSecret($secret, $options);
-                if ($reEncrypted === '' || !Support::startsWith($reEncrypted, 'v2:')) {
-                    continue;
+                foreach ($rows as $row) {
+                    $stateKey = (string) ($row['state_key'] ?? '');
+                    $payload = (string) ($row['payload'] ?? '');
+                    if ($stateKey !== '') {
+                        $lastKey = $stateKey;
+                    }
+                    if ($stateKey === '' || $payload === '' || Support::startsWith($payload, 'v2:')) {
+                        continue;
+                    }
+                    $usedLegacy = false;
+                    $secret = self::decryptSecret($payload, $options, $usedLegacy);
+                    if ($secret === '') {
+                        $unreadable++;
+                        continue;
+                    }
+                    $reEncrypted = self::encryptSecret($secret, $options);
+                    if ($reEncrypted === '' || !Support::startsWith($reEncrypted, 'v2:')) {
+                        continue;
+                    }
+                    $affected = $dbInstance->query(
+                        $dbInstance
+                            ->update('table.securitykit_states')
+                            ->rows(['payload' => $reEncrypted])
+                            ->where('state_key = ?', $stateKey)
+                            ->where('category = ?', 'totp_cfg')
+                            ->where('payload = ?', $payload)
+                    );
+                    if ((int) $affected === 1) {
+                        $migrated++;
+                    }
                 }
-                $dbInstance->query(
-                    $dbInstance
-                        ->update('table.securitykit_states')
-                        ->rows(['payload' => $reEncrypted])
-                        ->where('state_key = ?', $stateKey)
-                        ->where('category = ?', 'totp_cfg')
-                );
-                $migrated++;
+                if (count($rows) < 100) {
+                    break;
+                }
             }
             if ($unreadable > 0) {
                 Support::recordDegradation(
@@ -428,12 +453,54 @@ final class TotpService
     }
 
     /**
+     * Checks whether existing stored TOTP secrets can actually be decrypted with the active key ring.
+     *
+     * @return array{total: int, unreadable: int}
+     */
+    public static function verifyConfiguredSecretsReadable(?Db $db = null, ?Options $options = null): array
+    {
+        $total = 0;
+        $unreadable = 0;
+        if (!self::isCryptoAvailable()) {
+            return ['total' => 0, 'unreadable' => 0];
+        }
+        try {
+            $dbInstance = $db ?? Db::get();
+            $rows = $dbInstance->fetchAll(
+                $dbInstance
+                    ->select('payload')
+                    ->from('table.securitykit_states')
+                    ->where('category = ?', 'totp_cfg')
+                    ->limit(200)
+            );
+            foreach ($rows as $row) {
+                $payload = (string) ($row['payload'] ?? '');
+                if ($payload === '') {
+                    continue;
+                }
+                $total++;
+                $usedLegacy = false;
+                if (self::decryptSecret($payload, $options, $usedLegacy) === '') {
+                    $unreadable++;
+                }
+            }
+        } catch (\Throwable $e) {
+            return ['total' => $total, 'unreadable' => $unreadable];
+        }
+
+        return ['total' => $total, 'unreadable' => $unreadable];
+    }
+
+    /**
      * @return array<int, string>
      */
     private static function insertNewRecoveryCodes(int $uid, Db $dbInstance, ?Options $options, int $now): array
     {
         $codes = [];
-        $macKey = Support::deriveKey('totp_recovery', $options);
+        $macKey = Support::derivePrimaryKey('totp_recovery', $options);
+        if ($macKey === '') {
+            return [];
+        }
         for ($i = 0; $i < 8; $i++) {
             $raw = strtoupper(bin2hex(random_bytes(5))); // 40 bits per code
             $pretty = substr($raw, 0, 5) . '-' . substr($raw, 5, 5);
@@ -842,7 +909,7 @@ final class TotpService
 
     public static function encryptSecret(string $plain, ?Options $options = null): string
     {
-        $key = Support::deriveKey('totp_enc', $options);
+        $key = Support::derivePrimaryKey('totp_enc', $options);
         if ($key === '' || !self::isCryptoAvailable()) {
             return '';
         }

@@ -309,8 +309,39 @@ final class ConfigManager
         }
 
         $customDir = (string) ($settings['customPrivateDir'] ?? '');
-        if ($customDir !== '' && is_link($customDir)) {
-            $errors[] = '自定义私有目录不能是符号链接。';
+        if ($customDir !== '') {
+            if (preg_match('/[\r\n\0]/', $customDir) === 1 || strpos($customDir, '..') !== false) {
+                $errors[] = '自定义私有目录不能包含控制字符或 .. 路径穿越片段。';
+            } elseif (!Support::isAbsolutePath($customDir)) {
+                $errors[] = '自定义私有目录必须为绝对路径。';
+            } elseif (is_link($customDir)) {
+                $errors[] = '自定义私有目录不能是符号链接。';
+            } else {
+                $normCustom = rtrim($customDir, '/\\');
+                $siteRoot = rtrim(Support::siteRootDir(), '/\\');
+                $forbidden = [
+                    $siteRoot,
+                    $siteRoot . '/usr',
+                    $siteRoot . '/usr/uploads',
+                    $siteRoot . '/usr/plugins',
+                    $siteRoot . '/usr/themes',
+                    $siteRoot . '/var',
+                    $siteRoot . '/admin'
+                ];
+                if (in_array($normCustom, $forbidden, true)) {
+                    $errors[] = '自定义私有目录不能指向站点根目录或核心业务目录。';
+                }
+            }
+        }
+
+        foreach (self::parseLines((string) ($settings['wafAllowPaths'] ?? '')) as $ap) {
+            $qPos = strpos($ap, '?');
+            $cleanAp = $qPos !== false ? substr($ap, 0, $qPos) : $ap;
+            if ($cleanAp === '' || $cleanAp[0] !== '/' || rtrim($cleanAp, '/') === '') {
+                $errors[] = sprintf('WAF 白名单路径不能为根路径 / 且必须以 / 开头：%s', $ap);
+            } elseif (strpos($cleanAp, '..') !== false || preg_match('/[\r\n\0]/', $cleanAp) === 1) {
+                $errors[] = sprintf('WAF 白名单路径包含非法字符：%s', $ap);
+            }
         }
 
         return $errors;
@@ -427,7 +458,7 @@ final class ConfigManager
      */
     public static function secretKeys(): array
     {
-        return ['hideAdminSecret', 'turnstileSecretKey', 'webhookSecret', 'smtpPass'];
+        return ['hideAdminSecret', 'turnstileSecretKey', 'webhookUrl', 'webhookSecret', 'smtpPass'];
     }
 
     /**
@@ -600,9 +631,16 @@ final class ConfigManager
             }
         }
 
-        // Acquire lightweight non-blocking lock (CacheKit first, then local lock file).
+        // Acquire lightweight non-blocking lock; when remaining TTL < 48h, bypass CacheKit lock failures
+        // so a degraded CacheKit write path cannot starve prepend snapshot renewal indefinitely.
+        $remaining = 0;
+        if (is_array($snap) && ($snap['enabled'] ?? false) === true) {
+            $remaining = max(0, (int) ($snap['expiresAt'] ?? 0) - $ts);
+        }
         if (
-            CacheKitBridge::isAvailable() && !CacheKitBridge::add(CacheKitBridge::GROUP_LOCK, 'prepend_renew', '1', 300)
+            $remaining >= 172800
+            && CacheKitBridge::isAvailable()
+            && !CacheKitBridge::add(CacheKitBridge::GROUP_LOCK, 'prepend_renew', '1', 300)
         ) {
             return false;
         }
@@ -644,9 +682,16 @@ final class ConfigManager
             return false;
         }
         $now = $nowOverride ?? time();
-        $compiled = !$forceDisabled && (string) ($config['enabled'] ?? '1') === '1'
-            ? IpListService::compileFromDb($db, $now)
-            : IpListService::emptyList();
+        if (!$forceDisabled && (string) ($config['enabled'] ?? '1') === '1') {
+            $compileOk = false;
+            $compiled = IpListService::compileFromDb($db, $now, $compileOk);
+            // Never overwrite a valid 30-day Pre-CMS snapshot with an empty list on transient DB failure!
+            if (!$compileOk) {
+                return false;
+            }
+        } else {
+            $compiled = IpListService::emptyList();
+        }
 
         $activeBans = [];
         $activeBanEntries = [];
