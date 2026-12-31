@@ -97,7 +97,10 @@ final class AlertNotifier
 
         $webhookUrl = Support::trim((string) ($config['webhookUrl'] ?? ''));
         $allowPrivate = (string) ($config['allowPrivateAlertHost'] ?? '0') === '1';
-        if (((string) ($config['alertEnabled'] ?? '0') === '1' || ($payload['topic'] ?? '') === 'test') && $webhookUrl !== '') {
+        if (
+            ((string) ($config['alertEnabled'] ?? '0') === '1' || ($payload['topic'] ?? '') === 'test')
+            && $webhookUrl !== ''
+        ) {
             $body = self::formatWebhookPayload(
                 (string) ($config['webhookType'] ?? 'generic'),
                 (string) ($payload['title'] ?? 'SecurityKit 告警'),
@@ -110,20 +113,135 @@ final class AlertNotifier
         }
 
         $emailTo = Support::trim((string) ($config['emailTo'] ?? ''));
-        if (((string) ($config['emailEnabled'] ?? '0') === '1' || ($payload['topic'] ?? '') === 'test') && $emailTo !== '') {
+        if (
+            ((string) ($config['emailEnabled'] ?? '0') === '1' || ($payload['topic'] ?? '') === 'test')
+            && $emailTo !== ''
+        ) {
             $subject = '[Typecho安全卫士] ' . Support::stripHeaderCrlf((string) ($payload['title'] ?? '安全告警'));
-            $textBody = (string) ($payload['message'] ?? '') . "\n\n时间 (UTC): " . (string) ($payload['timestamp'] ?? gmdate('Y-m-d H:i:s'));
+            $textBody =
+                (string) ($payload['message'] ?? '')
+                . "\n\n时间 (UTC): "
+                . (string) ($payload['timestamp'] ?? gmdate('Y-m-d H:i:s'));
             $eRes = self::sendEmail($config, $subject, $textBody);
             $emailOk = $eRes['ok'];
             $emailMsg = $eRes['message'];
         }
 
-        return [
+        $res = [
             'webhookOk' => $webhookOk,
             'webhookMsg' => $webhookMsg,
             'emailOk' => $emailOk,
             'emailMsg' => $emailMsg
         ];
+        self::recordHistory($payload, $config, $res);
+
+        return $res;
+    }
+
+    /**
+     * Records last 20 alert delivery outcomes (redacted) for Diagnostics view.
+     *
+     * @param array<string, mixed> $payload
+     * @param array<string, mixed> $config
+     * @param array{webhookOk: bool, webhookMsg: string, emailOk: bool, emailMsg: string} $result
+     */
+    public static function recordHistory(array $payload, array $config, array $result, ?Db $db = null): void
+    {
+        try {
+            $dbInstance = $db ?? Db::get();
+            $history = self::getHistory($dbInstance);
+            $history[] = [
+                'ts' => time(),
+                'topic' => Support::truncateBytes((string) ($payload['topic'] ?? 'unknown'), 32),
+                'title' => Support::truncateBytes((string) ($payload['title'] ?? ''), 100),
+                'webhookOk' => $result['webhookOk'],
+                'webhookMsg' => Support::redactSecretText($result['webhookMsg']),
+                'emailOk' => $result['emailOk'],
+                'emailMsg' => Support::redactSecretText($result['emailMsg']),
+                'webhookEnabled' =>
+                    (string) ($config['alertEnabled'] ?? '0') === '1' || ($payload['topic'] ?? '') === 'test',
+                'emailEnabled' =>
+                    (string) ($config['emailEnabled'] ?? '0') === '1' || ($payload['topic'] ?? '') === 'test'
+            ];
+            if (count($history) > 20) {
+                $history = array_slice($history, -20);
+            }
+            $encoded = Support::jsonEncode($history);
+            $existing = $dbInstance->fetchRow(
+                $dbInstance
+                    ->select('state_key')
+                    ->from('table.securitykit_states')
+                    ->where('state_key = ?', 'alert_history')
+                    ->limit(1)
+            );
+            if (is_array($existing)) {
+                $dbInstance->query(
+                    $dbInstance
+                        ->update('table.securitykit_states')
+                        ->rows(['payload' => $encoded, 'created_at' => time(), 'expires_at' => 0])
+                        ->where('state_key = ?', 'alert_history')
+                );
+            } else {
+                $dbInstance->query($dbInstance
+                    ->insert('table.securitykit_states')
+                    ->rows([
+                        'state_key' => 'alert_history',
+                        'category' => 'alert_history',
+                        'owner_uid' => 0,
+                        'step_counter' => 0,
+                        'payload' => $encoded,
+                        'expires_at' => 0,
+                        'created_at' => time()
+                    ]));
+            }
+        } catch (\Throwable $e) {
+            Support::recordDegradation('alert_history', $e->getMessage());
+        }
+    }
+
+    /**
+     * @return array<int, array{ts: int, topic: string, title: string, webhookOk: bool, webhookMsg: string, emailOk: bool, emailMsg: string, webhookEnabled: bool, emailEnabled: bool}>
+     */
+    public static function getHistory(?Db $db = null): array
+    {
+        try {
+            $dbInstance = $db ?? Db::get();
+            $row = $dbInstance->fetchRow(
+                $dbInstance
+                    ->select('payload')
+                    ->from('table.securitykit_states')
+                    ->where('state_key = ?', 'alert_history')
+                    ->limit(1)
+            );
+            if (!is_array($row) || !isset($row['payload']) || !is_string($row['payload'])) {
+                return [];
+            }
+            $decoded = json_decode($row['payload'], true);
+            if (!is_array($decoded)) {
+                return [];
+            }
+            $out = [];
+            foreach ($decoded as $item) {
+                if (!is_array($item)) {
+                    continue;
+                }
+                $out[] = [
+                    'ts' => (int) ($item['ts'] ?? 0),
+                    'topic' => (string) ($item['topic'] ?? ''),
+                    'title' => (string) ($item['title'] ?? ''),
+                    'webhookOk' => (bool) ($item['webhookOk'] ?? false),
+                    'webhookMsg' => (string) ($item['webhookMsg'] ?? ''),
+                    'emailOk' => (bool) ($item['emailOk'] ?? false),
+                    'emailMsg' => (string) ($item['emailMsg'] ?? ''),
+                    'webhookEnabled' => (bool) ($item['webhookEnabled'] ?? false),
+                    'emailEnabled' => (bool) ($item['emailEnabled'] ?? false)
+                ];
+            }
+
+            return $out;
+        } catch (\Throwable $e) {
+            return [];
+        }
     }
 
     /**
@@ -132,40 +250,99 @@ final class AlertNotifier
      * @param callable|null $dnsResolver Optional injectable resolver returning array<int, string>.
      * @return array{ok: bool, host: string, port: int, pinnedIp: string, scheme: string, message: string}
      */
-    public static function validateOutboundUrl(string $url, bool $allowPrivate = false, ?callable $dnsResolver = null): array
-    {
+    public static function validateOutboundUrl(
+        string $url,
+        bool $allowPrivate = false,
+        ?callable $dnsResolver = null
+    ): array {
         $parts = parse_url(Support::trim($url));
         if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
-            return ['ok' => false, 'host' => '', 'port' => 0, 'pinnedIp' => '', 'scheme' => '', 'message' => 'URL 格式无效。'];
+            return [
+                'ok' => false,
+                'host' => '',
+                'port' => 0,
+                'pinnedIp' => '',
+                'scheme' => '',
+                'message' => 'URL 格式无效。'
+            ];
         }
         $scheme = strtolower((string) $parts['scheme']);
         if ($scheme !== 'http' && $scheme !== 'https') {
-            return ['ok' => false, 'host' => '', 'port' => 0, 'pinnedIp' => '', 'scheme' => '', 'message' => '仅允许 http/https 协议。'];
+            return [
+                'ok' => false,
+                'host' => '',
+                'port' => 0,
+                'pinnedIp' => '',
+                'scheme' => '',
+                'message' => '仅允许 http/https 协议。'
+            ];
         }
         if (isset($parts['user']) || isset($parts['pass'])) {
-            return ['ok' => false, 'host' => '', 'port' => 0, 'pinnedIp' => '', 'scheme' => '', 'message' => 'URL 不得包含内嵌认证信息。'];
+            return [
+                'ok' => false,
+                'host' => '',
+                'port' => 0,
+                'pinnedIp' => '',
+                'scheme' => '',
+                'message' => 'URL 不得包含内嵌认证信息。'
+            ];
         }
         $host = strtolower(trim((string) $parts['host'], '[]'));
-        if ($host === '' || (!$allowPrivate && ($host === 'localhost' || Support::endsWith($host, '.localhost')))) {
-            return ['ok' => false, 'host' => '', 'port' => 0, 'pinnedIp' => '', 'scheme' => '', 'message' => '目标主机被安全策略拒绝。'];
+        if ($host === '' || !$allowPrivate && ($host === 'localhost' || Support::endsWith($host, '.localhost'))) {
+            return [
+                'ok' => false,
+                'host' => '',
+                'port' => 0,
+                'pinnedIp' => '',
+                'scheme' => '',
+                'message' => '目标主机被安全策略拒绝。'
+            ];
         }
         $port = isset($parts['port']) ? (int) $parts['port'] : ($scheme === 'https' ? 443 : 80);
         if ($port < 1 || $port > 65535) {
-            return ['ok' => false, 'host' => '', 'port' => 0, 'pinnedIp' => '', 'scheme' => '', 'message' => '目标端口无效。'];
+            return [
+                'ok' => false,
+                'host' => '',
+                'port' => 0,
+                'pinnedIp' => '',
+                'scheme' => '',
+                'message' => '目标端口无效。'
+            ];
         }
 
         $ips = self::resolveHostIps($host, $dnsResolver);
         if (count($ips) === 0) {
-            return ['ok' => false, 'host' => $host, 'port' => $port, 'pinnedIp' => '', 'scheme' => $scheme, 'message' => '无法解析目标主机 IP。'];
+            return [
+                'ok' => false,
+                'host' => $host,
+                'port' => $port,
+                'pinnedIp' => '',
+                'scheme' => $scheme,
+                'message' => '无法解析目标主机 IP。'
+            ];
         }
 
         foreach ($ips as $ip) {
             if (!$allowPrivate && IpResolver::isPrivateOrReservedIp($ip)) {
-                return ['ok' => false, 'host' => $host, 'port' => $port, 'pinnedIp' => '', 'scheme' => $scheme, 'message' => '默认禁止向内网、环回或云元数据地址发送告警。'];
+                return [
+                    'ok' => false,
+                    'host' => $host,
+                    'port' => $port,
+                    'pinnedIp' => '',
+                    'scheme' => $scheme,
+                    'message' => '默认禁止向内网、环回或云元数据地址发送告警。'
+                ];
             }
         }
 
-        return ['ok' => true, 'host' => $host, 'port' => $port, 'pinnedIp' => $ips[0], 'scheme' => $scheme, 'message' => 'ok'];
+        return [
+            'ok' => true,
+            'host' => $host,
+            'port' => $port,
+            'pinnedIp' => $ips[0],
+            'scheme' => $scheme,
+            'message' => 'ok'
+        ];
     }
 
     /**
@@ -201,8 +378,12 @@ final class AlertNotifier
      * @param array<string, mixed> $bodyData
      * @return array{ok: bool, message: string}
      */
-    public static function sendSafeWebhook(string $url, array $bodyData, string $secret = '', bool $allowPrivate = false): array
-    {
+    public static function sendSafeWebhook(
+        string $url,
+        array $bodyData,
+        string $secret = '',
+        bool $allowPrivate = false
+    ): array {
         $check = self::validateOutboundUrl($url, $allowPrivate);
         if (!$check['ok']) {
             return ['ok' => false, 'message' => $check['message']];
@@ -218,7 +399,12 @@ final class AlertNotifier
             $headers[] = 'X-SecurityKit-Signature: sha256=' . $sig;
         }
 
-        $resolveEntry = $check['host'] . ':' . $check['port'] . ':' . (strpos($check['pinnedIp'], ':') !== false ? '[' . $check['pinnedIp'] . ']' : $check['pinnedIp']);
+        $resolveEntry =
+            $check['host']
+            . ':'
+            . $check['port']
+            . ':'
+            . (strpos($check['pinnedIp'], ':') !== false ? '[' . $check['pinnedIp'] . ']' : $check['pinnedIp']);
 
         $ch = curl_init($url);
         if ($ch === false) {
@@ -270,7 +456,7 @@ final class AlertNotifier
             return ['ok' => false, 'message' => '收件邮箱格式无效。'];
         }
         $fromRaw = Support::stripHeaderCrlf(Support::trim((string) ($config['emailFrom'] ?? '')));
-        $from = ($fromRaw !== '' && filter_var($fromRaw, FILTER_VALIDATE_EMAIL) !== false) ? $fromRaw : $to;
+        $from = $fromRaw !== '' && filter_var($fromRaw, FILTER_VALIDATE_EMAIL) !== false ? $fromRaw : $to;
         $safeSubject = Support::stripHeaderCrlf($subject);
         $encodedSubject = '=?UTF-8?B?' . base64_encode($safeSubject) . '?=';
         $transport = (string) ($config['emailTransport'] ?? 'smtp');
@@ -279,9 +465,11 @@ final class AlertNotifier
             $headers = "From: {$from}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit";
             $sent = @mail($to, $encodedSubject, $body, $headers);
 
-            return $sent
-                ? ['ok' => true, 'message' => '已调用 PHP mail() 发送邮件（送达率取决于主机配置）。']
-                : ['ok' => false, 'message' => 'PHP mail() 发送失败，建议使用 SMTP。'];
+            return (
+                $sent
+                    ? ['ok' => true, 'message' => '已调用 PHP mail() 发送邮件（送达率取决于主机配置）。']
+                    : ['ok' => false, 'message' => 'PHP mail() 发送失败，建议使用 SMTP。']
+            );
         }
 
         $host = strtolower(Support::trim((string) ($config['smtpHost'] ?? '')));
@@ -400,15 +588,25 @@ final class AlertNotifier
         $stuffed = preg_replace('/^\./m', '..', $safeBody);
         $finalBody = is_string($stuffed) ? $stuffed : $safeBody;
 
-        return 'From: <' . Support::stripHeaderCrlf($from) . ">\r\n"
-            . 'To: <' . Support::stripHeaderCrlf($to) . ">\r\n"
-            . 'Subject: ' . Support::stripHeaderCrlf($encodedSubject) . "\r\n"
-            . 'Date: ' . gmdate('r') . "\r\n"
+        return (
+            'From: <'
+            . Support::stripHeaderCrlf($from)
+            . ">\r\n"
+            . 'To: <'
+            . Support::stripHeaderCrlf($to)
+            . ">\r\n"
+            . 'Subject: '
+            . Support::stripHeaderCrlf($encodedSubject)
+            . "\r\n"
+            . 'Date: '
+            . gmdate('r')
+            . "\r\n"
             . "MIME-Version: 1.0\r\n"
             . "Content-Type: text/plain; charset=UTF-8\r\n"
             . "Content-Transfer-Encoding: 8bit\r\n"
             . "\r\n"
-            . $finalBody;
+            . $finalBody
+        );
     }
 
     /**
@@ -447,14 +645,16 @@ final class AlertNotifier
             $now = time();
             $key = 'alert_cd:' . hash('sha256', $topic);
             $existing = $dbInstance->fetchRow(
-                $dbInstance->select('expires_at')
+                $dbInstance
+                    ->select('expires_at')
                     ->from('table.securitykit_states')
                     ->where('state_key = ?', $key)
                     ->limit(1)
             );
             if (is_array($existing)) {
                 $affected = $dbInstance->query(
-                    $dbInstance->update('table.securitykit_states')
+                    $dbInstance
+                        ->update('table.securitykit_states')
                         ->rows(['expires_at' => $now + $cooldownSeconds])
                         ->where('state_key = ?', $key)
                         ->where('expires_at <= ?', $now)
@@ -462,18 +662,17 @@ final class AlertNotifier
 
                 return (int) $affected === 1;
             }
-            $dbInstance->query(
-                $dbInstance->insert('table.securitykit_states')
-                    ->rows([
-                        'state_key' => $key,
-                        'category' => 'alert_cd',
-                        'owner_uid' => 0,
-                        'step_counter' => 0,
-                        'payload' => $topic,
-                        'expires_at' => $now + $cooldownSeconds,
-                        'created_at' => $now
-                    ])
-            );
+            $dbInstance->query($dbInstance
+                ->insert('table.securitykit_states')
+                ->rows([
+                    'state_key' => $key,
+                    'category' => 'alert_cd',
+                    'owner_uid' => 0,
+                    'step_counter' => 0,
+                    'payload' => $topic,
+                    'expires_at' => $now + $cooldownSeconds,
+                    'created_at' => $now
+                ]));
 
             return true;
         } catch (\Throwable $e) {
@@ -492,10 +691,21 @@ final class AlertNotifier
         }
         if ($dnsResolver !== null) {
             $res = $dnsResolver($host);
+            if (!is_array($res)) {
+                return [];
+            }
+            $resolved = [];
+            foreach ($res as $candidate) {
+                if (!is_string($candidate)) {
+                    continue;
+                }
+                $norm = IpResolver::normalizeIp($candidate);
+                if ($norm !== null && $norm !== '') {
+                    $resolved[] = $norm;
+                }
+            }
 
-            return is_array($res) ? array_values(array_filter(array_map([IpResolver::class, 'normalizeIp'], $res), static function (?string $ip): bool {
-                return $ip !== null && $ip !== '';
-            })) : [];
+            return $resolved;
         }
         $ips = [];
         $records = @dns_get_record($host, DNS_A | DNS_AAAA);

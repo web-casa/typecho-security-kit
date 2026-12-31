@@ -6,7 +6,6 @@ namespace TypechoPlugin\SecurityKit\Tests;
 
 use TypechoPlugin\SecurityKit\Service\ConfigManager;
 use TypechoPlugin\SecurityKit\Service\PrependManager;
-use TypechoPlugin\SecurityKit\Service\Support;
 use TypechoPlugin\SecurityKit\Service\WafEngine;
 use TypechoPlugin\SecurityKit\Tests\TestCase\TypechoSqliteTestCase;
 
@@ -41,7 +40,12 @@ final class WafAndExemptionTest extends TypechoSqliteTestCase
         $this->assertSame('PROBE-001', $probe['ruleId']);
 
         // Clean technical search/comment passes cleanly.
-        $clean = WafEngine::inspectRequest($cfg, '/archives/12/', ['s' => 'Typecho 优化指南'], ['text' => '今天的博客文章讨论 PHP 性能优化。']);
+        $clean = WafEngine::inspectRequest(
+            $cfg,
+            '/archives/12/',
+            ['s' => 'Typecho 优化指南'],
+            ['text' => '今天的博客文章讨论 PHP 性能优化。']
+        );
         $this->assertNull($clean);
     }
 
@@ -54,15 +58,36 @@ final class WafAndExemptionTest extends TypechoSqliteTestCase
         $this->assertNotNull(WafEngine::inspectRequest($cfg, '/action/contents-post-edit', [], ['text' => $techPost]));
 
         // With verified role+CSRF exemption on 'text', allowed — while unexempt query param is STILL inspected!
-        $this->assertNull(WafEngine::inspectRequest($cfg, '/action/contents-post-edit', [], ['text' => $techPost], [], [], ['text']));
-        $this->assertNotNull(WafEngine::inspectRequest($cfg, '/action/contents-post-edit', ['x' => '../../etc/passwd'], ['text' => $techPost], [], [], ['text']));
+        $this->assertNull(WafEngine::inspectRequest(
+            $cfg,
+            '/action/contents-post-edit',
+            [],
+            ['text' => $techPost],
+            [],
+            [],
+            ['text']
+        ));
+        $this->assertNotNull(WafEngine::inspectRequest(
+            $cfg,
+            '/action/contents-post-edit',
+            ['x' => '../../etc/passwd'],
+            ['text' => $techPost],
+            [],
+            [],
+            ['text']
+        ));
 
         // Rule & path allowlist.
         $cfg['wafAllowRules'] = 'XSS-001';
         $this->assertNull(WafEngine::inspectRequest($cfg, '/', [], ['text' => '<script>alert(1)</script>']));
         $cfg['wafAllowRules'] = '';
         $cfg['wafAllowPaths'] = '/api/safe-webhook';
-        $this->assertNull(WafEngine::inspectRequest($cfg, '/api/safe-webhook?a=1', [], ['text' => '<script>alert(1)</script>']));
+        $this->assertNull(WafEngine::inspectRequest(
+            $cfg,
+            '/api/safe-webhook?a=1',
+            [],
+            ['text' => '<script>alert(1)</script>']
+        ));
     }
 
     public function testPrependManagerRespectsThirdPartyDirectiveAndTwoPhaseDisable(): void
@@ -89,7 +114,7 @@ final class WafAndExemptionTest extends TypechoSqliteTestCase
         $this->assertStringContainsString('upload_max_filesize = 32M', $after);
         $this->assertStringNotContainsString('SecurityKit', $after);
 
-        $snap = Support::readJsonFile($this->privateDir . '/prepend-snapshot.json');
+        $snap = ConfigManager::readPrependSnapshot();
         $this->assertIsArray($snap);
         $this->assertFalse((bool) ($snap['enabled'] ?? true));
 

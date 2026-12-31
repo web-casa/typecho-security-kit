@@ -27,9 +27,11 @@ final class PrependManager
     {
         $root = $rootDir !== null && $rootDir !== '' ? rtrim($rootDir, '/\\') : Support::siteRootDir();
         $sapi = $sapiOverride ?? PHP_SAPI;
-        $sapiOk = ($sapi === 'fpm-fcgi' || $sapi === 'cgi-fcgi' || $sapi === 'litespeed');
+        $sapiOk = $sapi === 'fpm-fcgi' || $sapi === 'cgi-fcgi' || $sapi === 'litespeed';
         $rawFilename = ini_get('user_ini.filename');
-        $iniFilename = is_string($rawFilename) && Support::trim($rawFilename) !== '' ? basename(Support::trim($rawFilename)) : '';
+        $iniFilename = is_string($rawFilename) && Support::trim($rawFilename) !== ''
+            ? basename(Support::trim($rawFilename))
+            : '';
         $iniPath = $iniFilename !== '' ? $root . DIRECTORY_SEPARATOR . $iniFilename : '';
 
         $hasManaged = false;
@@ -38,7 +40,8 @@ final class PrependManager
 
         if ($iniPath !== '' && is_file($iniPath) && !is_link($iniPath)) {
             $content = (string) @file_get_contents($iniPath);
-            $hasManaged = Support::contains($content, self::BEGIN_MARKER) && Support::contains($content, self::END_MARKER);
+            $hasManaged =
+                Support::contains($content, self::BEGIN_MARKER) && Support::contains($content, self::END_MARKER);
             $stripped = self::stripManagedBlock($content);
             $lines = preg_split('/\r\n|\r|\n/', $stripped);
             foreach (is_array($lines) ? $lines : [] as $line) {
@@ -59,7 +62,10 @@ final class PrependManager
             $message = '检测到站点根目录已有第三方 auto_prepend_file 指令，为避免冲突已拒绝覆盖。';
             $supported = false;
         } elseif (!$sapiOk) {
-            $message = '当前 PHP 运行模式（' . $sapi . '）不读取 .user.ini，前置模式仅适用于 PHP-FPM / CGI / LiteSpeed (LSPHP) 环境；默认双钩子防护仍正常生效。';
+            $message =
+                '当前 PHP 运行模式（'
+                . $sapi
+                . '）不读取 .user.ini，前置模式仅适用于 PHP-FPM / CGI / LiteSpeed (LSPHP) 环境；默认双钩子防护仍正常生效。';
             $supported = false;
         } elseif ($iniFilename === '') {
             $message = '当前环境已禁用 user_ini.filename，无法启用 .user.ini 前置模式。';
@@ -91,8 +97,12 @@ final class PrependManager
      * @param array<string, mixed> $config
      * @return array{ok: bool, message: string}
      */
-    public static function enable(array $config, ?Db $db = null, ?string $rootDir = null, ?string $sapiOverride = null): array
-    {
+    public static function enable(
+        array $config,
+        ?Db $db = null,
+        ?string $rootDir = null,
+        ?string $sapiOverride = null
+    ): array {
         $info = self::inspect($rootDir, $sapiOverride);
         if ($info['hasThirdPartyPrepend']) {
             return ['ok' => false, 'message' => $info['message']];
@@ -121,13 +131,12 @@ final class PrependManager
         }
 
         $safeBootstrap = str_replace(["\r", "\n", '"'], '', $bootstrapPath);
-        $block = self::BEGIN_MARKER . "\n"
-            . 'auto_prepend_file = "' . $safeBootstrap . '"' . "\n"
-            . self::END_MARKER . "\n";
+        $block =
+            self::BEGIN_MARKER . "\n" . 'auto_prepend_file = "' . $safeBootstrap . '"' . "\n" . self::END_MARKER . "\n";
 
         $existing = is_file($info['iniPath']) ? (string) @file_get_contents($info['iniPath']) : '';
         $clean = self::rtrimBlankLines(self::stripManagedBlock($existing));
-        $newContent = $clean !== '' ? ($clean . "\n\n" . $block) : $block;
+        $newContent = $clean !== '' ? $clean . "\n\n" . $block : $block;
 
         if (!Support::atomicWriteFile($info['iniPath'], $newContent, 0644)) {
             ConfigManager::syncPrependSnapshot($config, $db, true);
@@ -152,7 +161,9 @@ final class PrependManager
 
         $root = $rootDir !== null && $rootDir !== '' ? rtrim($rootDir, '/\\') : Support::siteRootDir();
         $rawFilename = ini_get('user_ini.filename');
-        $iniFilename = is_string($rawFilename) && Support::trim($rawFilename) !== '' ? basename(Support::trim($rawFilename)) : '.user.ini';
+        $iniFilename = is_string($rawFilename) && Support::trim($rawFilename) !== ''
+            ? basename(Support::trim($rawFilename))
+            : '.user.ini';
         $iniPath = $root . DIRECTORY_SEPARATOR . $iniFilename;
 
         if (!is_file($iniPath) || is_link($iniPath)) {
@@ -174,7 +185,10 @@ final class PrependManager
         }
 
         if (!Support::atomicWriteFile($iniPath, self::rtrimBlankLines($remaining) . "\n", 0644)) {
-            return ['ok' => false, 'message' => '快照已停用，但更新 ' . $iniFilename . ' 失败，请手动移除 SecurityKit 注释块。'];
+            return [
+                'ok' => false,
+                'message' => '快照已停用，但更新 ' . $iniFilename . ' 失败，请手动移除 SecurityKit 注释块。'
+            ];
         }
 
         return ['ok' => true, 'message' => '前置加速模式已安全停用，已保留站点原有 .user.ini 配置。'];
@@ -182,7 +196,8 @@ final class PrependManager
 
     public static function stripManagedBlock(string $content): string
     {
-        $pattern = '/^' . preg_quote(self::BEGIN_MARKER, '/') . '.*?^' . preg_quote(self::END_MARKER, '/') . '\r?\n?/ms';
+        $pattern =
+            '/^' . preg_quote(self::BEGIN_MARKER, '/') . '.*?^' . preg_quote(self::END_MARKER, '/') . '\r?\n?/ms';
         $res = preg_replace($pattern, '', $content);
 
         return is_string($res) ? $res : $content;

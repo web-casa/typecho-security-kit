@@ -40,22 +40,21 @@ final class AuditLogger
             $safeContext = self::redactContext($context);
             $ctxJson = Support::truncateBytes(Support::jsonEncode($safeContext), 2048);
 
-            $dbInstance->query(
-                $dbInstance->insert('table.securitykit_events')
-                    ->rows([
-                        'category' => Support::truncateBytes($category, 24),
-                        'severity' => Support::truncateBytes($severity, 16),
-                        'action_taken' => Support::truncateBytes($actionTaken, 24),
-                        'rule_id' => Support::truncateBytes($ruleId, 64),
-                        'ip' => Support::truncateBytes($ip, 64),
-                        'method' => Support::truncateBytes(strtoupper($method), 16),
-                        'request_uri' => Support::sanitizeUri($uri, 255),
-                        'target_account' => Support::truncateBytes($targetAccount, 64),
-                        'summary' => Support::truncateBytes($summary, 255),
-                        'context_json' => $ctxJson,
-                        'created_at' => $now
-                    ])
-            );
+            $dbInstance->query($dbInstance
+                ->insert('table.securitykit_events')
+                ->rows([
+                    'category' => Support::truncateBytes($category, 24),
+                    'severity' => Support::truncateBytes($severity, 16),
+                    'action_taken' => Support::truncateBytes($actionTaken, 24),
+                    'rule_id' => Support::truncateBytes($ruleId, 64),
+                    'ip' => Support::truncateBytes($ip, 64),
+                    'method' => Support::truncateBytes(strtoupper($method), 16),
+                    'request_uri' => Support::sanitizeUri($uri, 255),
+                    'target_account' => Support::truncateBytes($targetAccount, 64),
+                    'summary' => Support::truncateBytes($summary, 255),
+                    'context_json' => $ctxJson,
+                    'created_at' => $now
+                ]));
 
             // Opportunistically prune ~1 in 25 writes to keep storage bounded with minimal overhead.
             if (random_int(1, 25) === 1) {
@@ -74,34 +73,66 @@ final class AuditLogger
         $cutoff = $ts - ($retentionDays * 86400);
         $dbInstance = $db ?? Db::get();
 
-        $dbInstance->query(
-            $dbInstance->delete('table.securitykit_events')
-                ->where('created_at < ?', $cutoff)
-        );
+        $dbInstance->query($dbInstance->delete('table.securitykit_events')->where('created_at < ?', $cutoff));
         // Clean expired ephemeral states as well (never delete expires_at = 0 permanent rows!).
         $dbInstance->query(
-            $dbInstance->delete('table.securitykit_states')
-                ->where('expires_at > ?', 0)
-                ->where('expires_at < ?', $ts)
+            $dbInstance->delete('table.securitykit_states')->where('expires_at > ?', 0)->where('expires_at < ?', $ts)
         );
 
-        $cntObj = $dbInstance->fetchObject(
-            $dbInstance->select(['COUNT(*)' => 'cnt'])->from('table.securitykit_events')
+        // Retention: expired auto bans > 7d, expired manual bans > 30d.
+        $dbInstance->query(
+            $dbInstance
+                ->delete('table.securitykit_bans')
+                ->where('source IN (?, ?)', 'waf', 'auto_waf')
+                ->where('expires_at > ?', 0)
+                ->where('expires_at < ?', $ts - (7 * 86400))
         );
+        $dbInstance->query(
+            $dbInstance
+                ->delete('table.securitykit_bans')
+                ->where('expires_at > ?', 0)
+                ->where('expires_at < ?', $ts - (30 * 86400))
+        );
+
+        // Retention: keep latest 20 scan reports and latest 3 local baselines.
+        foreach (['report' => 20, 'baseline' => 3] as $scanType => $keep) {
+            $overflowScan = $dbInstance->fetchRow(
+                $dbInstance
+                    ->select('id')
+                    ->from('table.securitykit_scans')
+                    ->where('scan_type = ?', $scanType)
+                    ->order('id', Db::SORT_DESC)
+                    ->offset($keep - 1)
+                    ->limit(1)
+            );
+            if (is_array($overflowScan) && isset($overflowScan['id'])) {
+                $dbInstance->query(
+                    $dbInstance
+                        ->delete('table.securitykit_scans')
+                        ->where('scan_type = ?', $scanType)
+                        ->where('id < ?', (int) $overflowScan['id'])
+                );
+            }
+        }
+
+        $cntObj = $dbInstance->fetchObject($dbInstance->select(['COUNT(*)' => 'cnt'])->from(
+            'table.securitykit_events'
+        ));
         $total = is_object($cntObj) ? (int) $cntObj->cnt : 0;
         if ($total > $maxEvents) {
             $overflow = $dbInstance->fetchRow(
-                $dbInstance->select('id')
+                $dbInstance
+                    ->select('id')
                     ->from('table.securitykit_events')
                     ->order('id', Db::SORT_DESC)
                     ->offset($maxEvents - 1)
                     ->limit(1)
             );
             if (is_array($overflow) && isset($overflow['id'])) {
-                $dbInstance->query(
-                    $dbInstance->delete('table.securitykit_events')
-                        ->where('id < ?', (int) $overflow['id'])
-                );
+                $dbInstance->query($dbInstance->delete('table.securitykit_events')->where(
+                    'id < ?',
+                    (int) $overflow['id']
+                ));
             }
         }
     }
@@ -116,18 +147,21 @@ final class AuditLogger
         $ts = $now ?? time();
         $safeDays = max(3, min(30, $days));
         $startDayTs = strtotime(gmdate('Y-m-d', $ts - (($safeDays - 1) * 86400)) . ' 00:00:00 UTC');
-        $startTs = is_int($startDayTs) ? $startDayTs : ($ts - ($safeDays * 86400));
+        $startTs = is_int($startDayTs) ? $startDayTs : $ts - ($safeDays * 86400);
 
         $buckets = [];
+        $dayKeys = [];
         for ($i = 0; $i < $safeDays; $i++) {
             $dayKey = gmdate('Y-m-d', $startTs + ($i * 86400));
             $buckets[$dayKey] = 0;
+            $dayKeys[] = $dayKey;
         }
 
         try {
             $dbInstance = $db ?? Db::get();
             $rows = $dbInstance->fetchAll(
-                $dbInstance->select('created_at', 'action_taken')
+                $dbInstance
+                    ->select('created_at', 'action_taken')
                     ->from('table.securitykit_events')
                     ->where('created_at >= ?', $startTs)
                     ->where('action_taken <> ?', 'logged')
@@ -144,8 +178,8 @@ final class AuditLogger
         }
 
         $out = [];
-        foreach ($buckets as $date => $count) {
-            $out[] = ['date' => substr($date, 5), 'count' => $count];
+        foreach ($dayKeys as $date) {
+            $out[] = ['date' => substr($date, 5), 'count' => $buckets[$date]];
         }
 
         return $out;
@@ -157,7 +191,19 @@ final class AuditLogger
      */
     private static function redactContext(array $context): array
     {
-        $blockedKeys = ['password', 'pass', 'pwd', 'secret', 'token', 'cookie', 'authorization', 'totp', 'recovery', 'smtpPass', 'webhookSecret'];
+        $blockedKeys = [
+            'password',
+            'pass',
+            'pwd',
+            'secret',
+            'token',
+            'cookie',
+            'authorization',
+            'totp',
+            'recovery',
+            'smtpPass',
+            'webhookSecret'
+        ];
         $clean = [];
         foreach ($context as $k => $v) {
             $keyStr = (string) $k;

@@ -95,6 +95,7 @@ final class ConfigManager
             'smtpEncryption' => 'ssl',
             'smtpUser' => '',
             'smtpPass' => '',
+            'customPrivateDir' => '',
             'dropOnDeactivate' => '0'
         ];
     }
@@ -114,6 +115,8 @@ final class ConfigManager
         } catch (\Throwable $e) {
             $raw = [];
         }
+
+        /** @var array<string, mixed> $raw */
 
         return self::normalize($raw);
     }
@@ -146,9 +149,14 @@ final class ConfigManager
                     $out[$key] = array_values(array_unique($items));
                 } elseif (is_string($val) && Support::trim($val) !== '') {
                     $parts = preg_split('/[\r\n,]+/', $val);
-                    $out[$key] = is_array($parts) ? array_values(array_filter(array_map([Support::class, 'trim'], $parts), static function (string $s): bool {
-                        return $s !== '';
-                    })) : [];
+                    $out[$key] = is_array($parts)
+                        ? array_values(array_filter(
+                            array_map([Support::class, 'trim'], $parts),
+                            static function (string $s): bool {
+                                return $s !== '';
+                            }
+                        ))
+                        : [];
                 } else {
                     $out[$key] = [];
                 }
@@ -159,24 +167,56 @@ final class ConfigManager
 
         $out['uiMode'] = self::enumVal((string) $out['uiMode'], ['simple', 'advanced'], 'simple');
         $out['wafMode'] = self::enumVal((string) $out['wafMode'], ['observe', 'balanced', 'strict', 'off'], 'balanced');
-        $out['xmlrpcMode'] = self::enumVal((string) $out['xmlrpcMode'], ['disable_all', 'disable_pingback', 'allow'], 'disable_all');
-        $out['loginChallengeMode'] = self::enumVal((string) $out['loginChallengeMode'], ['passive', 'pow', 'turnstile'], 'passive');
-        $out['commentGuardMode'] = self::enumVal((string) $out['commentGuardMode'], ['off', 'passive', 'pow', 'turnstile'], 'passive');
+        $out['xmlrpcMode'] = self::enumVal(
+            (string) $out['xmlrpcMode'],
+            ['disable_all', 'disable_pingback', 'allow'],
+            'disable_all'
+        );
+        $out['loginChallengeMode'] = self::enumVal(
+            (string) $out['loginChallengeMode'],
+            ['passive', 'pow', 'turnstile'],
+            'passive'
+        );
+        $out['commentGuardMode'] = self::enumVal(
+            (string) $out['commentGuardMode'],
+            ['off', 'passive', 'pow', 'turnstile'],
+            'passive'
+        );
         $out['loginPowUi'] = self::enumVal((string) $out['loginPowUi'], ['auto', 'checkbox'], 'auto');
         $out['commentPowUi'] = self::enumVal((string) $out['commentPowUi'], ['auto', 'checkbox'], 'auto');
-        $out['commentActionOnRisk'] = self::enumVal((string) $out['commentActionOnRisk'], ['moderate', 'reject'], 'moderate');
-        $out['webhookType'] = self::enumVal((string) $out['webhookType'], ['generic', 'feishu', 'wecom', 'dingtalk', 'telegram', 'bark'], 'generic');
+        $out['commentActionOnRisk'] = self::enumVal(
+            (string) $out['commentActionOnRisk'],
+            ['moderate', 'reject'],
+            'moderate'
+        );
+        $out['webhookType'] = self::enumVal(
+            (string) $out['webhookType'],
+            ['generic', 'feishu', 'wecom', 'dingtalk', 'telegram', 'bark'],
+            'generic'
+        );
         $out['emailTransport'] = self::enumVal((string) $out['emailTransport'], ['smtp', 'mail'], 'smtp');
         $out['smtpEncryption'] = self::enumVal((string) $out['smtpEncryption'], ['ssl', 'tls', 'none'], 'ssl');
 
         $boolKeys = [
-            'enabled', 'adminExemption', 'trustCloudflare', 'verifySearchBots', 'prependMode',
-            'loginProtection', 'hideAdminEnabled', 'blockXmlrpcWith2fa',
-            'uploadGuard', 'disableThemeEditor', 'securityHeaders', 'turnstileFailSafe',
-            'alertEnabled', 'allowPrivateAlertHost', 'emailEnabled', 'dropOnDeactivate'
+            'enabled',
+            'adminExemption',
+            'trustCloudflare',
+            'verifySearchBots',
+            'prependMode',
+            'loginProtection',
+            'hideAdminEnabled',
+            'blockXmlrpcWith2fa',
+            'uploadGuard',
+            'disableThemeEditor',
+            'securityHeaders',
+            'turnstileFailSafe',
+            'alertEnabled',
+            'allowPrivateAlertHost',
+            'emailEnabled',
+            'dropOnDeactivate'
         ];
         foreach ($boolKeys as $bk) {
-            $out[$bk] = ((string) $out[$bk] === '1') ? '1' : '0';
+            $out[$bk] = (string) $out[$bk] === '1' ? '1' : '0';
         }
 
         $out['globalRateLimit'] = (string) self::clampInt((string) $out['globalRateLimit'], 10, 5000, 120);
@@ -192,7 +232,12 @@ final class ConfigManager
         $out['loginLockThreshold'] = (string) self::clampInt((string) $out['loginLockThreshold'], 3, 50, 5);
         $out['loginLockMinutes'] = (string) self::clampInt((string) $out['loginLockMinutes'], 1, 1440, 15);
         $out['loginPowMaxNumber'] = (string) self::clampInt((string) $out['loginPowMaxNumber'], 5000, 500000, 35000);
-        $out['commentPowMaxNumber'] = (string) self::clampInt((string) $out['commentPowMaxNumber'], 5000, 500000, 25000);
+        $out['commentPowMaxNumber'] = (string) self::clampInt(
+            (string) $out['commentPowMaxNumber'],
+            5000,
+            500000,
+            25000
+        );
         $out['logRetentionDays'] = (string) self::clampInt((string) $out['logRetentionDays'], 1, 365, 30);
         $out['maxEvents'] = (string) self::clampInt((string) $out['maxEvents'], 100, 50000, 5000);
         $out['alertCooldownMinutes'] = (string) self::clampInt((string) $out['alertCooldownMinutes'], 1, 1440, 30);
@@ -227,7 +272,10 @@ final class ConfigManager
         $loginChal = (string) ($settings['loginChallengeMode'] ?? 'passive');
         $commentChal = (string) ($settings['commentGuardMode'] ?? 'passive');
         if ($loginChal === 'turnstile' || $commentChal === 'turnstile') {
-            if ((string) ($settings['turnstileSiteKey'] ?? '') === '' || (string) ($settings['turnstileSecretKey'] ?? '') === '') {
+            if (
+                (string) ($settings['turnstileSiteKey'] ?? '') === ''
+                || (string) ($settings['turnstileSecretKey'] ?? '') === ''
+            ) {
                 $errors[] = '启用 Cloudflare Turnstile 时必须同时填写 Site Key 与 Secret Key。';
             }
         }
@@ -260,6 +308,11 @@ final class ConfigManager
             }
         }
 
+        $customDir = (string) ($settings['customPrivateDir'] ?? '');
+        if ($customDir !== '' && is_link($customDir)) {
+            $errors[] = '自定义私有目录不能是符号链接。';
+        }
+
         return $errors;
     }
 
@@ -277,7 +330,8 @@ final class ConfigManager
         $optName = 'plugin:' . Support::PLUGIN_NAME;
 
         $existing = $dbInstance->fetchRow(
-            $dbInstance->select('name')
+            $dbInstance
+                ->select('name')
                 ->from('table.options')
                 ->where('name = ?', $optName)
                 ->where('user = ?', 0)
@@ -285,16 +339,16 @@ final class ConfigManager
         );
         if (is_array($existing)) {
             $dbInstance->query(
-                $dbInstance->update('table.options')
+                $dbInstance
+                    ->update('table.options')
                     ->rows(['value' => $value])
                     ->where('name = ?', $optName)
                     ->where('user = ?', 0)
             );
         } else {
-            $dbInstance->query(
-                $dbInstance->insert('table.options')
-                    ->rows(['name' => $optName, 'user' => 0, 'value' => $value])
-            );
+            $dbInstance->query($dbInstance
+                ->insert('table.options')
+                ->rows(['name' => $optName, 'user' => 0, 'value' => $value]));
         }
     }
 
@@ -317,6 +371,7 @@ final class ConfigManager
             'disableThemeEditor',
             'alertEnabled',
             'emailEnabled',
+            'customPrivateDir',
             'dropOnDeactivate'
         ];
         $count = 0;
@@ -362,61 +417,265 @@ final class ConfigManager
         return array_values(array_unique($result));
     }
 
+    public const SNAPSHOT_TTL_SECONDS = 2592000; // 30 days (auto-renewed daily)
+    public const SNAPSHOT_RENEW_THRESHOLD = 2505600; // 29 days remaining (< 29d => renew once/day)
+
+    /**
+     * Returns secret field names redacted on JSON export unless explicitly included.
+     *
+     * @return array<int, string>
+     */
+    public static function secretKeys(): array
+    {
+        return ['hideAdminSecret', 'turnstileSecretKey', 'webhookSecret', 'smtpPass'];
+    }
+
+    /**
+     * @param array<string, mixed> $config
+     * @return array<string, mixed>
+     */
+    public static function exportConfig(array $config, bool $includeSecrets = false): array
+    {
+        $out = self::normalize($config);
+        if (!$includeSecrets) {
+            foreach (self::secretKeys() as $sk) {
+                $out[$sk] = '';
+            }
+        }
+
+        return [
+            'plugin' => Support::PLUGIN_NAME,
+            'version' => Support::PLUGIN_VERSION,
+            'exportedAt' => time(),
+            'includesSecrets' => $includeSecrets,
+            'config' => $out
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $currentConfig
+     */
+    public static function savePreviousBackup(array $currentConfig, ?Db $db = null): void
+    {
+        try {
+            $dbInstance = $db ?? Db::get();
+            $key = 'cfg_prev_backup';
+            $now = time();
+            $payload = Support::jsonEncode(self::normalize($currentConfig));
+            $exists = $dbInstance->fetchRow(
+                $dbInstance
+                    ->select('state_key')
+                    ->from('table.securitykit_states')
+                    ->where('state_key = ?', $key)
+                    ->limit(1)
+            );
+            if (is_array($exists)) {
+                $dbInstance->query(
+                    $dbInstance
+                        ->update('table.securitykit_states')
+                        ->rows(['payload' => $payload, 'created_at' => $now, 'expires_at' => 0])
+                        ->where('state_key = ?', $key)
+                );
+            } else {
+                $dbInstance->query($dbInstance
+                    ->insert('table.securitykit_states')
+                    ->rows([
+                        'state_key' => $key,
+                        'category' => 'cfg_backup',
+                        'owner_uid' => 0,
+                        'step_counter' => 0,
+                        'payload' => $payload,
+                        'expires_at' => 0,
+                        'created_at' => $now
+                    ]));
+            }
+        } catch (\Throwable $e) {
+            Support::recordDegradation('cfg_backup', $e->getMessage());
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public static function readPreviousBackup(?Db $db = null): ?array
+    {
+        try {
+            $dbInstance = $db ?? Db::get();
+            $row = $dbInstance->fetchRow(
+                $dbInstance
+                    ->select('payload')
+                    ->from('table.securitykit_states')
+                    ->where('state_key = ?', 'cfg_prev_backup')
+                    ->limit(1)
+            );
+            if (!is_array($row) || !isset($row['payload']) || !is_string($row['payload'])) {
+                return null;
+            }
+            $decoded = json_decode($row['payload'], true);
+            if (!is_array($decoded)) {
+                return null;
+            }
+
+            /** @var array<string, mixed> $decoded */
+
+            return self::normalize($decoded);
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public static function readPrependSnapshot(?string $customDir = null): ?array
+    {
+        $pDir = Support::persistentPrivateDir('', $customDir);
+        if ($pDir !== '') {
+            $snap = Support::readProtectedJsonFile($pDir . DIRECTORY_SEPARATOR . 'prepend-snapshot.php');
+            if (is_array($snap)) {
+                return $snap;
+            }
+        }
+        $tDir = Support::privateDir();
+        if ($tDir !== '') {
+            $legacy = Support::readProtectedJsonFile($tDir . DIRECTORY_SEPARATOR . 'prepend-snapshot.json');
+            if (is_array($legacy)) {
+                return $legacy;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return array{exists: bool, enabled: bool, generatedAt: int, expiresAt: int, remainingSeconds: int, path: string, expired: bool}
+     */
+    public static function getSnapshotMeta(?string $customDir = null): array
+    {
+        $pDir = Support::persistentPrivateDir('', $customDir);
+        $path = $pDir !== '' ? $pDir . DIRECTORY_SEPARATOR . 'prepend-snapshot.php' : '';
+        $snap = self::readPrependSnapshot($customDir);
+        $now = time();
+        if (!is_array($snap)) {
+            return [
+                'exists' => false,
+                'enabled' => false,
+                'generatedAt' => 0,
+                'expiresAt' => 0,
+                'remainingSeconds' => 0,
+                'path' => $path,
+                'expired' => true
+            ];
+        }
+        $exp = (int) ($snap['expiresAt'] ?? 0);
+        $rem = max(0, $exp - $now);
+
+        return [
+            'exists' => true,
+            'enabled' => ($snap['enabled'] ?? false) === true,
+            'generatedAt' => (int) ($snap['generatedAt'] ?? 0),
+            'expiresAt' => $exp,
+            'remainingSeconds' => $rem,
+            'path' => $path,
+            'expired' => $exp < $now
+        ];
+    }
+
+    /**
+     * Automatically renews the persistent prepend snapshot once every 24h (or if missing/expired).
+     *
+     * @param array<string, mixed> $config
+     */
+    public static function maybeRenewPrependSnapshot(array $config, ?Db $db = null, ?int $now = null): bool
+    {
+        if ((string) ($config['enabled'] ?? '1') !== '1' || (string) ($config['prependMode'] ?? '0') !== '1') {
+            return false;
+        }
+        $ts = $now ?? time();
+        $snap = self::readPrependSnapshot((string) ($config['customPrivateDir'] ?? ''));
+        if (is_array($snap) && ($snap['enabled'] ?? false) === true) {
+            $exp = (int) ($snap['expiresAt'] ?? 0);
+            if (($exp - $ts) >= self::SNAPSHOT_RENEW_THRESHOLD) {
+                return false;
+            }
+        }
+
+        // Acquire lightweight non-blocking lock (CacheKit first, then local lock file).
+        if (
+            CacheKitBridge::isAvailable() && !CacheKitBridge::add(CacheKitBridge::GROUP_LOCK, 'prepend_renew', '1', 300)
+        ) {
+            return false;
+        }
+        $lockDir = Support::privateDir();
+        $fp = null;
+        if ($lockDir !== '') {
+            $lockFile = $lockDir . DIRECTORY_SEPARATOR . 'prepend-renew.lock';
+            $fp = @fopen($lockFile, 'c+');
+            if (is_resource($fp) && !@flock($fp, LOCK_EX | LOCK_NB)) {
+                @fclose($fp);
+
+                return false;
+            }
+        }
+        try {
+            return self::syncPrependSnapshot($config, $db, false, $ts);
+        } finally {
+            if (is_resource($fp)) {
+                @flock($fp, LOCK_UN);
+                @fclose($fp);
+            }
+        }
+    }
+
     /**
      * Writes an atomic DB-free snapshot consumed by bootstrap.php in auto_prepend_file mode.
      *
      * @param array<string, mixed> $config
      */
-    public static function syncPrependSnapshot(array $config, ?Db $db = null, bool $forceDisabled = false): bool
-    {
-        $dir = Support::privateDir();
+    public static function syncPrependSnapshot(
+        array $config,
+        ?Db $db = null,
+        bool $forceDisabled = false,
+        ?int $nowOverride = null
+    ): bool {
+        $customDir = (string) ($config['customPrivateDir'] ?? '');
+        $dir = Support::persistentPrivateDir('', $customDir);
         if ($dir === '') {
             return false;
         }
+        $now = $nowOverride ?? time();
+        $compiled = !$forceDisabled && (string) ($config['enabled'] ?? '1') === '1'
+            ? IpListService::compileFromDb($db, $now)
+            : IpListService::emptyList();
+
         $activeBans = [];
         $activeBanEntries = [];
         $activeAllows = [];
-        $now = time();
-
-        if (!$forceDisabled && (string) ($config['enabled'] ?? '1') === '1') {
-            try {
-                $dbInstance = $db ?? Db::get();
-                $rows = $dbInstance->fetchAll(
-                    $dbInstance->select('ip_cidr', 'list_type', 'expires_at')
-                        ->from('table.securitykit_bans')
-                        ->where('(expires_at = ? OR expires_at > ?)', 0, $now)
-                        ->order('id', Db::SORT_DESC)
-                        ->limit(1000)
-                );
-                foreach ($rows as $row) {
-                    $cidr = (string) ($row['ip_cidr'] ?? '');
-                    if ($cidr === '') {
-                        continue;
-                    }
-                    $exp = (int) ($row['expires_at'] ?? 0);
-                    if (($row['list_type'] ?? '') === 'allow') {
-                        $activeAllows[] = $cidr;
-                    } else {
-                        $activeBans[] = $cidr;
-                        $activeBanEntries[] = ['cidr' => $cidr, 'exp' => $exp];
-                    }
-                }
-            } catch (\Throwable $e) {
-                $activeBans = [];
-                $activeBanEntries = [];
-                $activeAllows = [];
-            }
+        foreach ($compiled['allowExact'] as $ip => $exp) {
+            $activeAllows[] = ['cidr' => $ip, 'exp' => $exp];
+        }
+        foreach ($compiled['allowCidrs'] as $entry) {
+            $activeAllows[] = $entry;
+        }
+        foreach ($compiled['blockExact'] as $ip => $entry) {
+            $activeBans[] = $ip;
+            $activeBanEntries[] = ['cidr' => $ip, 'exp' => $entry['exp'], 'id' => $entry['id']];
+        }
+        foreach ($compiled['blockCidrs'] as $entry) {
+            $activeBans[] = $entry['cidr'];
+            $activeBanEntries[] = $entry;
         }
 
-        $enabled = !$forceDisabled
+        $enabled =
+            !$forceDisabled
             && (string) ($config['enabled'] ?? '1') === '1'
             && (string) ($config['prependMode'] ?? '0') === '1';
 
         $snapshot = [
-            'version' => 2,
+            'version' => 3,
             'enabled' => $enabled,
             'generatedAt' => $now,
-            'expiresAt' => $now + 86400 * 7,
+            'expiresAt' => $now + self::SNAPSHOT_TTL_SECONDS,
             'wafMode' => (string) ($config['wafMode'] ?? 'balanced'),
             'rulesets' => is_array($config['wafRulesets'] ?? null) ? $config['wafRulesets'] : [],
             'allowRules' => self::parseLines((string) ($config['wafAllowRules'] ?? '')),
@@ -425,16 +684,23 @@ final class ConfigManager
             'trustedProxies' => self::parseLines((string) ($config['trustedProxies'] ?? '')),
             'globalRateLimit' => (int) ($config['globalRateLimit'] ?? 120),
             'globalRateWindow' => (int) ($config['globalRateWindow'] ?? 60),
+            'compiledIpList' => $compiled,
             'activeBans' => array_values(array_unique($activeBans)),
             'activeBanEntries' => $activeBanEntries,
-            'activeAllows' => array_values(array_unique($activeAllows))
+            'activeAllows' => $activeAllows
         ];
 
-        return Support::atomicWriteFile(
-            $dir . DIRECTORY_SEPARATOR . 'prepend-snapshot.json',
-            Support::jsonEncode($snapshot),
-            0600
-        );
+        $ok = Support::writeProtectedJsonFile($dir . DIRECTORY_SEPARATOR . 'prepend-snapshot.php', $snapshot, 0600);
+        // Clean legacy /tmp snapshot if present so stale allow/block lists cannot linger.
+        $tmpDir = Support::privateDir();
+        if ($ok && $tmpDir !== '' && $tmpDir !== $dir) {
+            $legacy = $tmpDir . DIRECTORY_SEPARATOR . 'prepend-snapshot.json';
+            if (is_file($legacy) && !is_link($legacy)) {
+                @unlink($legacy);
+            }
+        }
+
+        return $ok;
     }
 
     /**

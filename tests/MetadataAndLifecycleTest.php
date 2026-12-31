@@ -17,7 +17,7 @@ final class MetadataAndLifecycleTest extends TypechoSqliteTestCase
         $pluginFile = dirname(__DIR__) . '/Plugin.php';
         $info = TypechoPlugin::parseInfo($pluginFile);
 
-        $this->assertSame('1.0.0', $info['version']);
+        $this->assertSame('1.1.0', $info['version']);
         $this->assertSame('web.casa', $info['author']);
         $this->assertSame('https://web.casa/typecho', $info['homepage']);
         $this->assertTrue((bool) $info['activate']);
@@ -29,20 +29,20 @@ final class MetadataAndLifecycleTest extends TypechoSqliteTestCase
     public function testActivateAndDeactivateAreSymmetricAndPreserveData(): void
     {
         $msg = Plugin::activate();
+        $this->assertIsString($msg);
         $this->assertStringContainsString('Typecho安全卫士', $msg);
 
-        $this->db->query(
-            $this->db->insert('table.securitykit_bans')
-                ->rows([
-                    'ip_cidr' => '198.51.100.77',
-                    'list_type' => 'block',
-                    'source' => 'manual',
-                    'reason' => 'test persist',
-                    'hit_count' => 0,
-                    'expires_at' => 0,
-                    'created_at' => time()
-                ])
-        );
+        $this->db->query($this->db
+            ->insert('table.securitykit_bans')
+            ->rows([
+                'ip_cidr' => '198.51.100.77',
+                'list_type' => 'block',
+                'source' => 'manual',
+                'reason' => 'test persist',
+                'hit_count' => 0,
+                'expires_at' => 0,
+                'created_at' => time()
+            ]));
 
         Plugin::deactivate();
 

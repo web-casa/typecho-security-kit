@@ -6,7 +6,12 @@ declare(strict_types=1);
 // Runs strictly before DB/CMS initialization with zero DB queries, stage-level
 // completion flags, and silent fail-open error isolation.
 
-if (!defined('__TYPECHO_ROOT_DIR__') && isset($_SERVER['SCRIPT_FILENAME']) && is_string($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
+if (
+    !defined('__TYPECHO_ROOT_DIR__')
+    && isset($_SERVER['SCRIPT_FILENAME'])
+    && is_string($_SERVER['SCRIPT_FILENAME'])
+    && realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__
+) {
     exit;
 }
 
@@ -15,12 +20,13 @@ if (defined('__SECURITYKIT_PREPEND__')) {
 }
 define('__SECURITYKIT_PREPEND__', true);
 
-$GLOBALS['__SECURITYKIT_STAGE__'] = [
+$skStage = [
     'attempted' => true,
     'ip_ban_checked' => false,
     'early_probe_checked' => false,
     'global_rate_checked' => false
 ];
+$GLOBALS['__SECURITYKIT_STAGE__'] = $skStage;
 
 try {
     if (defined('__SECURITYKIT_BYPASS__') && constant('__SECURITYKIT_BYPASS__') === true) {
@@ -28,7 +34,14 @@ try {
     }
 
     $skServiceDir = __DIR__ . DIRECTORY_SEPARATOR . 'Service';
-    foreach (['Support.php', 'IpResolver.php', 'RateLimiter.php', 'WafEngine.php'] as $skFile) {
+    foreach ([
+        'Support.php',
+        'CacheKitBridge.php',
+        'IpResolver.php',
+        'IpListService.php',
+        'RateLimiter.php',
+        'WafEngine.php'
+    ] as $skFile) {
         $skPath = $skServiceDir . DIRECTORY_SEPARATOR . $skFile;
         if (!is_file($skPath)) {
             return;
@@ -40,14 +53,24 @@ try {
         return;
     }
 
-    $skPrivateDir = \TypechoPlugin\SecurityKit\Service\Support::privateDir();
-    if ($skPrivateDir === '') {
-        return;
-    }
+    // Softly bootstrap sibling CacheKit in Pre-CMS mode (zero DB queries).
+    \TypechoPlugin\SecurityKit\Service\CacheKitBridge::tryBootstrapPreCms();
 
-    $skSnapshot = \TypechoPlugin\SecurityKit\Service\Support::readJsonFile(
-        $skPrivateDir . DIRECTORY_SEPARATOR . 'prepend-snapshot.json'
-    );
+    $skSnapshot = null;
+    $skPersistentDir = \TypechoPlugin\SecurityKit\Service\Support::persistentPrivateDir();
+    if ($skPersistentDir !== '') {
+        $skSnapshot = \TypechoPlugin\SecurityKit\Service\Support::readProtectedJsonFile(
+            $skPersistentDir . DIRECTORY_SEPARATOR . 'prepend-snapshot.php'
+        );
+    }
+    if (!is_array($skSnapshot)) {
+        $skPrivateDir = \TypechoPlugin\SecurityKit\Service\Support::privateDir();
+        if ($skPrivateDir !== '') {
+            $skSnapshot = \TypechoPlugin\SecurityKit\Service\Support::readProtectedJsonFile(
+                $skPrivateDir . DIRECTORY_SEPARATOR . 'prepend-snapshot.json'
+            );
+        }
+    }
     if (
         !is_array($skSnapshot)
         || ($skSnapshot['enabled'] ?? false) !== true
@@ -60,26 +83,14 @@ try {
     $skIp = $skIpInfo['ip'];
 
     $skNow = time();
-    $skAllows = is_array($skSnapshot['activeAllows'] ?? null) ? $skSnapshot['activeAllows'] : [];
-    $skBans = [];
-    if (is_array($skSnapshot['activeBanEntries'] ?? null)) {
-        foreach ($skSnapshot['activeBanEntries'] as $skEntry) {
-            if (!is_array($skEntry) || !isset($skEntry['cidr']) || !is_string($skEntry['cidr'])) {
-                continue;
-            }
-            $skExp = (int) ($skEntry['exp'] ?? 0);
-            if ($skExp === 0 || $skExp > $skNow) {
-                $skBans[] = $skEntry['cidr'];
-            }
-        }
-    } elseif (is_array($skSnapshot['activeBans'] ?? null)) {
-        $skBans = $skSnapshot['activeBans'];
-    }
-    $skListResult = \TypechoPlugin\SecurityKit\Service\WafEngine::evaluateIpLists($skIp, $skAllows, $skBans);
+    $skCompiled = \TypechoPlugin\SecurityKit\Service\IpListService::fromSnapshot($skSnapshot);
+    $skListEval = \TypechoPlugin\SecurityKit\Service\IpListService::evaluateCompiled($skIp, $skCompiled, $skNow);
+    $skListResult = $skListEval['decision'];
     if ($skListResult === 'allow') {
-        $GLOBALS['__SECURITYKIT_STAGE__']['ip_ban_checked'] = true;
-        $GLOBALS['__SECURITYKIT_STAGE__']['early_probe_checked'] = true;
-        $GLOBALS['__SECURITYKIT_STAGE__']['global_rate_checked'] = true;
+        $skStage['ip_ban_checked'] = true;
+        $skStage['early_probe_checked'] = true;
+        $skStage['global_rate_checked'] = true;
+        $GLOBALS['__SECURITYKIT_STAGE__'] = $skStage;
 
         return;
     }
@@ -89,20 +100,24 @@ try {
             '访问已被安全策略拦截',
             '当前来源 IP 暂时处于安全封禁名单中。如您为正常访客，请稍后重试或联系站长核实。'
         );
-        \TypechoPlugin\SecurityKit\Service\Support::emitStatusAndExit(
-            403,
-            $skHtml,
-            'text/html',
-            ['Cache-Control' => 'no-store']
-        );
+        \TypechoPlugin\SecurityKit\Service\Support::emitStatusAndExit(403, $skHtml, 'text/html', [
+            'Cache-Control' => 'no-store'
+        ]);
     }
-    $GLOBALS['__SECURITYKIT_STAGE__']['ip_ban_checked'] = true;
+    $skStage['ip_ban_checked'] = true;
+    $GLOBALS['__SECURITYKIT_STAGE__'] = $skStage;
 
     $skUri = isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/';
     $skWafMode = (string) ($skSnapshot['wafMode'] ?? 'balanced');
-    $skRulesets = is_array($skSnapshot['rulesets'] ?? null) ? $skSnapshot['rulesets'] : [];
-    $skAllowRules = is_array($skSnapshot['allowRules'] ?? null) ? $skSnapshot['allowRules'] : [];
-    $skAllowPaths = is_array($skSnapshot['allowPaths'] ?? null) ? $skSnapshot['allowPaths'] : [];
+    $skRulesets = is_array($skSnapshot['rulesets'] ?? null)
+        ? array_values(array_filter($skSnapshot['rulesets'], 'is_string'))
+        : [];
+    $skAllowRules = is_array($skSnapshot['allowRules'] ?? null)
+        ? array_values(array_filter($skSnapshot['allowRules'], 'is_string'))
+        : [];
+    $skAllowPaths = is_array($skSnapshot['allowPaths'] ?? null)
+        ? array_values(array_filter($skSnapshot['allowPaths'], 'is_string'))
+        : [];
 
     // Pre-CMS runs only identity-independent URI probe checks; body rules run inside CMS with auth+CSRF context.
     if ($skWafMode === 'balanced' || $skWafMode === 'strict') {
@@ -120,36 +135,30 @@ try {
                 '检测到对敏感路径的异常探测行为，本次请求已被安全策略阻断。',
                 $skProbeHit['ruleId']
             );
-            \TypechoPlugin\SecurityKit\Service\Support::emitStatusAndExit(
-                403,
-                $skHtml,
-                'text/html',
-                ['Cache-Control' => 'no-store']
-            );
+            \TypechoPlugin\SecurityKit\Service\Support::emitStatusAndExit(403, $skHtml, 'text/html', [
+                'Cache-Control' => 'no-store'
+            ]);
         }
-        $GLOBALS['__SECURITYKIT_STAGE__']['early_probe_checked'] = true;
+        $skStage['early_probe_checked'] = true;
+        $GLOBALS['__SECURITYKIT_STAGE__'] = $skStage;
     }
 
     $skLimit = max(10, (int) ($skSnapshot['globalRateLimit'] ?? 120));
     $skWindow = max(10, (int) ($skSnapshot['globalRateWindow'] ?? 60));
     $skRate = \TypechoPlugin\SecurityKit\Service\RateLimiter::checkAndHit('global', $skIp, $skLimit, $skWindow);
     if (!$skRate['degraded']) {
-        $GLOBALS['__SECURITYKIT_STAGE__']['global_rate_checked'] = true;
+        $skStage['global_rate_checked'] = true;
+        $GLOBALS['__SECURITYKIT_STAGE__'] = $skStage;
         if (!$skRate['allowed']) {
             $skHtml = \TypechoPlugin\SecurityKit\Service\Support::renderBlockPage(
                 429,
                 '访问频率过快',
                 '您的请求过于频繁，请稍作等待后再试。'
             );
-            \TypechoPlugin\SecurityKit\Service\Support::emitStatusAndExit(
-                429,
-                $skHtml,
-                'text/html',
-                [
-                    'Retry-After' => (string) max(1, $skRate['retryAfter']),
-                    'Cache-Control' => 'no-store'
-                ]
-            );
+            \TypechoPlugin\SecurityKit\Service\Support::emitStatusAndExit(429, $skHtml, 'text/html', [
+                'Retry-After' => (string) max(1, $skRate['retryAfter']),
+                'Cache-Control' => 'no-store'
+            ]);
         }
     }
 } catch (\Throwable $e) {

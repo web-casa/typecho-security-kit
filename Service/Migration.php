@@ -306,20 +306,29 @@ final class Migration
         switch ($driver) {
             case 'mysql':
                 $rows = $db->fetchAll($db->query("SHOW COLUMNS FROM `{$table}`", Db::WRITE));
-
-                return array_values(array_map('strval', array_column($rows, 'Field')));
+                $col = 'Field';
+                break;
             case 'pgsql':
-                $q = $db->select('column_name')
+                $q = $db
+                    ->select('column_name')
                     ->from('information_schema.columns')
                     ->where('table_schema = current_schema()')
                     ->where('table_name = ?', $table);
                 $rows = $db->fetchAll($db->query($q, Db::WRITE));
-
-                return array_values(array_map('strval', array_column($rows, 'column_name')));
+                $col = 'column_name';
+                break;
             default:
                 $rows = $db->fetchAll($db->query("PRAGMA table_info(\"{$table}\")", Db::WRITE));
-
-                return array_values(array_map('strval', array_column($rows, 'name')));
+                $col = 'name';
+                break;
         }
+        $columns = [];
+        foreach ($rows as $row) {
+            if (is_array($row) && isset($row[$col]) && is_scalar($row[$col])) {
+                $columns[] = (string) $row[$col];
+            }
+        }
+
+        return $columns;
     }
 }

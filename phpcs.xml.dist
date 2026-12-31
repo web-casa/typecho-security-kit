@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<ruleset name="Typecho SecurityKit QA">
-    <description>PSR-12 and PHP 7.4-8.6 compatibility checks for Typecho SecurityKit plugin.</description>
+<ruleset name="Typecho SecurityKit PHPCompatibility">
+    <description>PHP 7.4-8.6 compatibility checks for Typecho SecurityKit plugin (formatting/lint handled by Mago).</description>
 
     <file>Plugin.php</file>
-    <file>PublicAction.php</file>
     <file>AdminAction.php</file>
+    <file>PublicAction.php</file>
     <file>bootstrap.php</file>
     <file>panel/console.php</file>
     <file>Service</file>
@@ -15,13 +15,5 @@
 
     <config name="testVersion" value="7.4-8.6"/>
 
-    <rule ref="PSR12">
-        <!-- Typecho requires `if (!defined('__TYPECHO_ROOT_DIR__')) { exit; }` guard at top of every plugin file. -->
-        <exclude name="PSR1.Files.SideEffects.FoundWithSymbols"/>
-        <!-- Keep long Chinese UI descriptions, WAF regexes, and inline Worker JS intact. -->
-        <exclude name="Generic.Files.LineLength.TooLong"/>
-        <!-- Embedded CSS/SVG/HTML lines inside panel template & inline JS strings. -->
-        <exclude-pattern>panel/console.php</exclude-pattern>
-    </rule>
     <rule ref="PHPCompatibility"/>
 </ruleset>

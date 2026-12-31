@@ -101,7 +101,8 @@ final class TotpService
         $counter = pack('N*', 0) . pack('N*', $step);
         $hash = hash_hmac('sha1', $counter, $secretBin, true);
         $offset = ord($hash[19]) & 0x0F;
-        $binary = ((ord($hash[$offset]) & 0x7F) << 24)
+        $binary =
+            ((ord($hash[$offset]) & 0x7F) << 24)
             | ((ord($hash[$offset + 1]) & 0xFF) << 16)
             | ((ord($hash[$offset + 2]) & 0xFF) << 8)
             | (ord($hash[$offset + 3]) & 0xFF);
@@ -113,8 +114,12 @@ final class TotpService
     /**
      * Returns matched time-step integer on valid code within +-1 step window, or null.
      */
-    public static function matchStep(string $base32Secret, string $inputCode, ?int $timestamp = null, int $window = 1): ?int
-    {
+    public static function matchStep(
+        string $base32Secret,
+        string $inputCode,
+        ?int $timestamp = null,
+        int $window = 1
+    ): ?int {
         $code = Support::trim(str_replace(' ', '', $inputCode));
         if (preg_match('/^\d{6}$/', $code) !== 1) {
             return null;
@@ -134,9 +139,7 @@ final class TotpService
     {
         $cleanIssuer = str_replace(':', '', Support::trim($issuer) !== '' ? Support::trim($issuer) : 'Typecho');
         $cleanAccount = str_replace(':', '', Support::trim($account) !== '' ? Support::trim($account) : 'admin');
-        $suffix = '?secret=' . rawurlencode($secret)
-            . '&issuer=' . rawurlencode($cleanIssuer)
-            . '&digits=6&period=30';
+        $suffix = '?secret=' . rawurlencode($secret) . '&issuer=' . rawurlencode($cleanIssuer) . '&digits=6&period=30';
 
         // Prefer standard issuer:account label when it fits inside QR Version 8 ECC-L (192 bytes).
         $fullUri = 'otpauth://totp/' . rawurlencode($cleanIssuer . ':' . $cleanAccount) . $suffix;
@@ -154,7 +157,9 @@ final class TotpService
         // Fallback 2: bound issuer UTF-8 bytes so QR rendering never overflows Version 8.
         $trimmedAccount = Support::truncateBytes($cleanAccount, 24);
         $shortLabel = rawurlencode($trimmedAccount);
-        $baseOverhead = strlen('otpauth://totp/' . $shortLabel . '?secret=' . rawurlencode($secret) . '&issuer=&digits=6&period=30');
+        $baseOverhead = strlen(
+            'otpauth://totp/' . $shortLabel . '?secret=' . rawurlencode($secret) . '&issuer=&digits=6&period=30'
+        );
         $budget = max(6, 190 - $baseOverhead);
         $safeIssuer = $cleanIssuer;
         while ($safeIssuer !== '' && strlen(rawurlencode($safeIssuer)) > $budget) {
@@ -168,19 +173,33 @@ final class TotpService
             $safeIssuer = 'Typecho';
         }
 
-        return 'otpauth://totp/' . $shortLabel
-            . '?secret=' . rawurlencode($secret)
-            . '&issuer=' . rawurlencode($safeIssuer)
-            . '&digits=6&period=30';
+        return (
+            'otpauth://totp/'
+            . $shortLabel
+            . '?secret='
+            . rawurlencode($secret)
+            . '&issuer='
+            . rawurlencode($safeIssuer)
+            . '&digits=6&period=30'
+        );
     }
 
     /**
      * @return array{ok: bool, recoveryCodes: array<int, string>, message: string}
      */
-    public static function enableForUser(int $uid, string $base32Secret, ?Db $db = null, ?Options $options = null, int $initialStep = 0): array
-    {
+    public static function enableForUser(
+        int $uid,
+        string $base32Secret,
+        ?Db $db = null,
+        ?Options $options = null,
+        int $initialStep = 0
+    ): array {
         if (!self::isCryptoAvailable()) {
-            return ['ok' => false, 'recoveryCodes' => [], 'message' => '当前 PHP OpenSSL 不支持 AES-256-GCM 认证加密，已禁用 2FA 绑定。'];
+            return [
+                'ok' => false,
+                'recoveryCodes' => [],
+                'message' => '当前 PHP OpenSSL 不支持 AES-256-GCM 认证加密，已禁用 2FA 绑定。'
+            ];
         }
         $encrypted = self::encryptSecret($base32Secret, $options);
         if ($encrypted === '') {
@@ -192,7 +211,8 @@ final class TotpService
         $now = time();
 
         $existing = $dbInstance->fetchRow(
-            $dbInstance->select('state_key')
+            $dbInstance
+                ->select('state_key')
                 ->from('table.securitykit_states')
                 ->where('state_key = ?', $stateKey)
                 ->limit(1)
@@ -200,28 +220,29 @@ final class TotpService
         $stepInit = max(0, $initialStep);
         if (is_array($existing)) {
             $dbInstance->query(
-                $dbInstance->update('table.securitykit_states')
+                $dbInstance
+                    ->update('table.securitykit_states')
                     ->rows(['payload' => $encrypted, 'step_counter' => $stepInit, 'expires_at' => 0])
                     ->where('state_key = ?', $stateKey)
             );
         } else {
-            $dbInstance->query(
-                $dbInstance->insert('table.securitykit_states')
-                    ->rows([
-                        'state_key' => $stateKey,
-                        'category' => 'totp_cfg',
-                        'owner_uid' => $uid,
-                        'step_counter' => $stepInit,
-                        'payload' => $encrypted,
-                        'expires_at' => 0,
-                        'created_at' => $now
-                    ])
-            );
+            $dbInstance->query($dbInstance
+                ->insert('table.securitykit_states')
+                ->rows([
+                    'state_key' => $stateKey,
+                    'category' => 'totp_cfg',
+                    'owner_uid' => $uid,
+                    'step_counter' => $stepInit,
+                    'payload' => $encrypted,
+                    'expires_at' => 0,
+                    'created_at' => $now
+                ]));
         }
 
         // Regenerate 8 single-use recovery codes.
         $dbInstance->query(
-            $dbInstance->delete('table.securitykit_states')
+            $dbInstance
+                ->delete('table.securitykit_states')
                 ->where('category = ?', 'totp_recovery')
                 ->where('owner_uid = ?', $uid)
         );
@@ -232,32 +253,33 @@ final class TotpService
             $pretty = substr($raw, 0, 5) . '-' . substr($raw, 5, 5);
             $codes[] = $pretty;
             $digest = hash_hmac('sha256', $uid . '|' . $raw, $macKey);
-            $dbInstance->query(
-                $dbInstance->insert('table.securitykit_states')
-                    ->rows([
-                        'state_key' => 'recovery:' . $uid . ':' . substr($digest, 0, 48),
-                        'category' => 'totp_recovery',
-                        'owner_uid' => $uid,
-                        'step_counter' => 0,
-                        'payload' => 'unused',
-                        'expires_at' => 0,
-                        'created_at' => $now
-                    ])
-            );
+            $dbInstance->query($dbInstance
+                ->insert('table.securitykit_states')
+                ->rows([
+                    'state_key' => 'recovery:' . $uid . ':' . substr($digest, 0, 48),
+                    'category' => 'totp_recovery',
+                    'owner_uid' => $uid,
+                    'step_counter' => 0,
+                    'payload' => 'unused',
+                    'expires_at' => 0,
+                    'created_at' => $now
+                ]));
         }
 
-        return ['ok' => true, 'recoveryCodes' => $codes, 'message' => '两步验证已开启，请妥善保存以下 8 个一次性恢复码。'];
+        return [
+            'ok' => true,
+            'recoveryCodes' => $codes,
+            'message' => '两步验证已开启，请妥善保存以下 8 个一次性恢复码。'
+        ];
     }
 
     public static function disableForUser(int $uid, ?Db $db = null): void
     {
         $dbInstance = $db ?? Db::get();
+        $dbInstance->query($dbInstance->delete('table.securitykit_states')->where('state_key = ?', 'totp_cfg:' . $uid));
         $dbInstance->query(
-            $dbInstance->delete('table.securitykit_states')
-                ->where('state_key = ?', 'totp_cfg:' . $uid)
-        );
-        $dbInstance->query(
-            $dbInstance->delete('table.securitykit_states')
+            $dbInstance
+                ->delete('table.securitykit_states')
                 ->where('category = ?', 'totp_recovery')
                 ->where('owner_uid = ?', $uid)
         );
@@ -272,7 +294,8 @@ final class TotpService
         try {
             $dbInstance = $db ?? Db::get();
             $row = $dbInstance->fetchRow(
-                $dbInstance->select('state_key')
+                $dbInstance
+                    ->select('state_key')
                     ->from('table.securitykit_states')
                     ->where('state_key = ?', 'totp_cfg:' . $uid)
                     ->limit(1)
@@ -299,7 +322,8 @@ final class TotpService
         $dbInstance = $db ?? Db::get();
         $stateKey = 'totp_cfg:' . $uid;
         $row = $dbInstance->fetchRow(
-            $dbInstance->select('payload', 'step_counter')
+            $dbInstance
+                ->select('payload', 'step_counter')
                 ->from('table.securitykit_states')
                 ->where('state_key = ?', $stateKey)
                 ->limit(1)
@@ -313,7 +337,7 @@ final class TotpService
 
         // 1. Try 6-digit TOTP with atomic step_counter anti-replay UPDATE.
         if (preg_match('/^\d{6}$/', $digitsOnly) === 1) {
-            $secret = self::decryptSecret($row['payload'], $options);
+            $secret = self::decryptSecret($row['payload'], $options, $usedLegacy);
             if ($secret === '') {
                 return ['ok' => false, 'usedRecovery' => false, 'message' => '两步验证密钥解密失败。'];
             }
@@ -321,9 +345,18 @@ final class TotpService
             if ($matchedStep === null) {
                 return ['ok' => false, 'usedRecovery' => false, 'message' => '动态验证码不正确或已过期。'];
             }
+            $updateRows = ['step_counter' => $matchedStep];
+            if ($usedLegacy === true) {
+                // Transparently upgrade legacy v1 (config.inc.php hash) ciphertext to persistent v2 key.
+                $reEncrypted = self::encryptSecret($secret, $options);
+                if ($reEncrypted !== '') {
+                    $updateRows['payload'] = $reEncrypted;
+                }
+            }
             $affected = $dbInstance->query(
-                $dbInstance->update('table.securitykit_states')
-                    ->rows(['step_counter' => $matchedStep])
+                $dbInstance
+                    ->update('table.securitykit_states')
+                    ->rows($updateRows)
                     ->where('state_key = ?', $stateKey)
                     ->where('step_counter < ?', $matchedStep)
             );
@@ -334,23 +367,29 @@ final class TotpService
             return ['ok' => true, 'usedRecovery' => false, 'message' => '动态验证码校验通过。'];
         }
 
-        // 2. Try single-use recovery code with atomic DELETE.
+        // 2. Try single-use recovery code with atomic DELETE across primary + legacy key candidates.
         $normalizedRecovery = strtoupper(str_replace(['-', ' '], '', $clean));
         if (preg_match('/^[A-F0-9]{10}$/', $normalizedRecovery) === 1) {
-            $macKey = Support::deriveKey('totp_recovery', $options);
-            $digest = hash_hmac('sha256', $uid . '|' . $normalizedRecovery, $macKey);
-            $recKey = 'recovery:' . $uid . ':' . substr($digest, 0, 48);
-            $deleted = $dbInstance->query(
-                $dbInstance->delete('table.securitykit_states')
-                    ->where('state_key = ?', $recKey)
-                    ->where('category = ?', 'totp_recovery')
-                    ->where('owner_uid = ?', $uid)
-            );
-            if ((int) $deleted === 1) {
-                // Recovery login revokes prior trusted devices for safety.
-                self::revokeAllDevices($uid, $dbInstance);
+            foreach (Support::deriveKeyCandidates('totp_recovery', $options) as $cand) {
+                $digest = hash_hmac('sha256', $uid . '|' . $normalizedRecovery, $cand['key']);
+                $recKey = 'recovery:' . $uid . ':' . substr($digest, 0, 48);
+                $deleted = $dbInstance->query(
+                    $dbInstance
+                        ->delete('table.securitykit_states')
+                        ->where('state_key = ?', $recKey)
+                        ->where('category = ?', 'totp_recovery')
+                        ->where('owner_uid = ?', $uid)
+                );
+                if ((int) $deleted === 1) {
+                    // Recovery login revokes prior trusted devices for safety.
+                    self::revokeAllDevices($uid, $dbInstance);
 
-                return ['ok' => true, 'usedRecovery' => true, 'message' => '已使用一次性恢复码完成验证（旧信任设备已撤销）。'];
+                    return [
+                        'ok' => true,
+                        'usedRecovery' => true,
+                        'message' => '已使用一次性恢复码完成验证（旧信任设备已撤销）。'
+                    ];
+                }
             }
         }
 
@@ -362,7 +401,8 @@ final class TotpService
         try {
             $dbInstance = $db ?? Db::get();
             $obj = $dbInstance->fetchObject(
-                $dbInstance->select(['COUNT(*)' => 'cnt'])
+                $dbInstance
+                    ->select(['COUNT(*)' => 'cnt'])
                     ->from('table.securitykit_states')
                     ->where('category = ?', 'totp_recovery')
                     ->where('owner_uid = ?', $uid)
@@ -377,26 +417,190 @@ final class TotpService
     /**
      * Issues a stateful 30-day trusted-device bearer token (HTTPS only unless overridden in tests).
      */
-    public static function issueTrustedDevice(int $uid, ?Db $db = null, ?int $now = null): string
-    {
+    public static function issueTrustedDevice(
+        int $uid,
+        ?Db $db = null,
+        ?int $now = null,
+        string $ip = '',
+        string $userAgent = ''
+    ): string {
         $ts = $now ?? time();
         $token = Support::randomHex(32);
         $stateKey = 'device:' . hash('sha256', $token);
         $dbInstance = $db ?? Db::get();
-        $dbInstance->query(
-            $dbInstance->insert('table.securitykit_states')
-                ->rows([
-                    'state_key' => $stateKey,
-                    'category' => 'totp_device',
-                    'owner_uid' => $uid,
-                    'step_counter' => 0,
-                    'payload' => Support::jsonEncode(['issued' => $ts]),
-                    'expires_at' => $ts + self::DEVICE_TTL,
-                    'created_at' => $ts
-                ])
-        );
+        $uaSummary = self::summarizeUserAgent($userAgent);
+        $dbInstance->query($dbInstance
+            ->insert('table.securitykit_states')
+            ->rows([
+                'state_key' => $stateKey,
+                'category' => 'totp_device',
+                'owner_uid' => $uid,
+                'step_counter' => 0,
+                'payload' => Support::jsonEncode([
+                    'issued' => $ts,
+                    'ip' => Support::truncateBytes($ip, 64),
+                    'ua' => $uaSummary
+                ]),
+                'expires_at' => $ts + self::DEVICE_TTL,
+                'created_at' => $ts
+            ]));
 
         return $token;
+    }
+
+    /**
+     * @return array<int, array{stateKey: string, ip: string, ua: string, issued: int, expiresAt: int}>
+     */
+    public static function listTrustedDevices(int $uid, ?Db $db = null, ?int $now = null): array
+    {
+        try {
+            $dbInstance = $db ?? Db::get();
+            $rows = $dbInstance->fetchAll(
+                $dbInstance
+                    ->select('state_key', 'payload', 'created_at', 'expires_at')
+                    ->from('table.securitykit_states')
+                    ->where('category = ?', 'totp_device')
+                    ->where('owner_uid = ?', $uid)
+                    ->where('expires_at > ?', $now ?? time())
+                    ->order('created_at', Db::SORT_DESC)
+                    ->limit(50)
+            );
+            $out = [];
+            foreach ($rows as $row) {
+                $data = json_decode((string) ($row['payload'] ?? '{}'), true);
+                if (!is_array($data)) {
+                    $data = [];
+                }
+                $out[] = [
+                    'stateKey' => (string) ($row['state_key'] ?? ''),
+                    'ip' => (string) ($data['ip'] ?? '—'),
+                    'ua' => (string) ($data['ua'] ?? '未知设备'),
+                    'issued' => (int) ($data['issued'] ?? $row['created_at'] ?? 0),
+                    'expiresAt' => (int) ($row['expires_at'] ?? 0)
+                ];
+            }
+
+            return $out;
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
+    public static function revokeDevice(int $uid, string $stateKey, ?Db $db = null): bool
+    {
+        if (preg_match('/^device:[a-f0-9]{64}$/', $stateKey) !== 1) {
+            return false;
+        }
+        $dbInstance = $db ?? Db::get();
+        $affected = $dbInstance->query(
+            $dbInstance
+                ->delete('table.securitykit_states')
+                ->where('state_key = ?', $stateKey)
+                ->where('category = ?', 'totp_device')
+                ->where('owner_uid = ?', $uid)
+        );
+
+        return (int) $affected > 0;
+    }
+
+    /**
+     * One-time physical file 2FA reset (expires after 15 minutes, immediately unlinked upon use).
+     * Drop `<siteRoot>/.securitykit-reset-2fa` or `<persistentPrivateDir>/reset-2fa.txt` containing
+     * target username (or `ALL`) via SFTP/SSH to safely unbind TOTP without losing database state.
+     */
+    public static function consumePhysicalResetIfPresent(?Db $db = null, ?int $now = null): ?string
+    {
+        $ts = $now ?? time();
+        $paths = [
+            Support::siteRootDir() . DIRECTORY_SEPARATOR . '.securitykit-reset-2fa'
+        ];
+        $pDir = Support::persistentPrivateDir();
+        if ($pDir !== '') {
+            $paths[] = $pDir . DIRECTORY_SEPARATOR . 'reset-2fa.txt';
+        }
+
+        foreach ($paths as $file) {
+            if (!is_file($file) || is_link($file)) {
+                continue;
+            }
+            clearstatcache(true, $file);
+            $size = @filesize($file);
+            $mtime = @filemtime($file);
+            if (!is_int($size) || $size <= 0 || $size > 256 || !is_int($mtime) || $mtime < ($ts - 900)) {
+                @unlink($file);
+                continue;
+            }
+            $target = Support::trim((string) @file_get_contents($file, false, null, 0, 256));
+            // Always unlink immediately so the file is strictly single-use.
+            @unlink($file);
+            if ($target === '') {
+                continue;
+            }
+
+            try {
+                $dbInstance = $db ?? Db::get();
+                if (strtoupper($target) === 'ALL') {
+                    $dbInstance->query($dbInstance->delete('table.securitykit_states')->where(
+                        'category = ?',
+                        'totp_cfg'
+                    ));
+                    $dbInstance->query($dbInstance->delete('table.securitykit_states')->where(
+                        'category = ?',
+                        'totp_recovery'
+                    ));
+                    $dbInstance->query($dbInstance->delete('table.securitykit_states')->where(
+                        'category = ?',
+                        'totp_device'
+                    ));
+
+                    return 'ALL';
+                }
+                $uRow = $dbInstance->fetchRow(
+                    $dbInstance->select('uid', 'name')->from('table.users')->where('name = ?', $target)->limit(1)
+                );
+                if (is_array($uRow) && isset($uRow['uid'])) {
+                    self::disableForUser((int) $uRow['uid'], $dbInstance);
+
+                    return (string) ($uRow['name'] ?? $target);
+                }
+            } catch (\Throwable $e) {
+                Support::recordDegradation('totp_physical_reset', $e->getMessage());
+            }
+        }
+
+        return null;
+    }
+
+    private static function summarizeUserAgent(string $ua): string
+    {
+        $clean = Support::trim($ua);
+        if ($clean === '') {
+            return '未知设备';
+        }
+        $browser = 'Browser';
+        if (strpos($clean, 'Edg/') !== false) {
+            $browser = 'Edge';
+        } elseif (strpos($clean, 'Chrome/') !== false) {
+            $browser = 'Chrome';
+        } elseif (strpos($clean, 'Firefox/') !== false) {
+            $browser = 'Firefox';
+        } elseif (strpos($clean, 'Safari/') !== false) {
+            $browser = 'Safari';
+        }
+        $os = 'Unknown OS';
+        if (stripos($clean, 'iPhone') !== false || stripos($clean, 'iPad') !== false) {
+            $os = 'iOS';
+        } elseif (stripos($clean, 'Android') !== false) {
+            $os = 'Android';
+        } elseif (stripos($clean, 'Mac OS X') !== false || stripos($clean, 'Macintosh') !== false) {
+            $os = 'macOS';
+        } elseif (stripos($clean, 'Windows') !== false) {
+            $os = 'Windows';
+        } elseif (stripos($clean, 'Linux') !== false) {
+            $os = 'Linux';
+        }
+
+        return $browser . ' · ' . $os;
     }
 
     public static function isTrustedDeviceValid(int $uid, string $token, ?Db $db = null, ?int $now = null): bool
@@ -408,7 +612,8 @@ final class TotpService
         try {
             $dbInstance = $db ?? Db::get();
             $row = $dbInstance->fetchRow(
-                $dbInstance->select('state_key')
+                $dbInstance
+                    ->select('state_key')
                     ->from('table.securitykit_states')
                     ->where('state_key = ?', 'device:' . hash('sha256', $clean))
                     ->where('category = ?', 'totp_device')
@@ -427,7 +632,8 @@ final class TotpService
     {
         $dbInstance = $db ?? Db::get();
         $dbInstance->query(
-            $dbInstance->delete('table.securitykit_states')
+            $dbInstance
+                ->delete('table.securitykit_states')
                 ->where('category = ?', 'totp_device')
                 ->where('owner_uid = ?', $uid)
         );
@@ -438,7 +644,8 @@ final class TotpService
         try {
             $dbInstance = $db ?? Db::get();
             $obj = $dbInstance->fetchObject(
-                $dbInstance->select(['COUNT(*)' => 'cnt'])
+                $dbInstance
+                    ->select(['COUNT(*)' => 'cnt'])
                     ->from('table.securitykit_states')
                     ->where('category = ?', 'totp_device')
                     ->where('owner_uid = ?', $uid)
@@ -464,25 +671,39 @@ final class TotpService
             return '';
         }
 
-        return base64_encode($iv . $tag . $cipher);
+        return 'v2:' . base64_encode($iv . $tag . $cipher);
     }
 
-    public static function decryptSecret(string $blob, ?Options $options = null): string
+    /**
+     * @param-out bool $usedLegacyKey
+     */
+    public static function decryptSecret(string $blob, ?Options $options = null, ?bool &$usedLegacyKey = null): string
     {
-        $key = Support::deriveKey('totp_enc', $options);
-        if ($key === '' || !self::isCryptoAvailable()) {
+        $usedLegacyKey = false;
+        if (!self::isCryptoAvailable()) {
             return '';
         }
-        $raw = base64_decode($blob, true);
+        $isV2 = Support::startsWith($blob, 'v2:');
+        $payload = $isV2 ? substr($blob, 3) : $blob;
+        $raw = base64_decode($payload, true);
         if (!is_string($raw) || strlen($raw) <= 28) {
             return '';
         }
         $iv = substr($raw, 0, 12);
         $tag = substr($raw, 12, 16);
         $cipher = substr($raw, 28);
-        $plain = openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
 
-        return is_string($plain) ? $plain : '';
+        $candidates = Support::deriveKeyCandidates('totp_enc', $options);
+        foreach ($candidates as $idx => $cand) {
+            $plain = openssl_decrypt($cipher, 'aes-256-gcm', $cand['key'], OPENSSL_RAW_DATA, $iv, $tag);
+            if (is_string($plain) && $plain !== '') {
+                $usedLegacyKey = !$isV2 || $idx > 0;
+
+                return $plain;
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -510,11 +731,27 @@ final class TotpService
         }
         $dim = max(120, min(320, $pixelSize));
 
-        return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' . $total . ' ' . $total . '"'
-            . ' width="' . $dim . '" height="' . $dim . '" role="img" aria-label="TOTP QR Code"'
+        return (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '
+            . $total
+            . ' '
+            . $total
+            . '"'
+            . ' width="'
+            . $dim
+            . '" height="'
+            . $dim
+            . '" role="img" aria-label="TOTP QR Code"'
             . ' style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;display:block;">'
-            . '<rect width="' . $total . '" height="' . $total . '" fill="#ffffff"/>'
-            . '<path d="' . implode('', $paths) . '" fill="#111827"/></svg>';
+            . '<rect width="'
+            . $total
+            . '" height="'
+            . $total
+            . '" fill="#ffffff"/>'
+            . '<path d="'
+            . implode('', $paths)
+            . '" fill="#111827"/></svg>'
+        );
     }
 
     /**
@@ -537,7 +774,7 @@ final class TotpService
         $len = strlen($data);
         $version = 0;
         foreach ($specs as $v => $spec) {
-            if ($len + 2 <= $spec[0]) {
+            if (($len + 2) <= $spec[0]) {
                 $version = $v;
                 break;
             }
@@ -606,8 +843,8 @@ final class TotpService
         self::placeFinder($matrix, $reserved, $size, 0, $size - 7);
 
         // Timing patterns
-        for ($i = 8; $i < $size - 8; $i++) {
-            $bit = ($i % 2 === 0) ? 1 : 0;
+        for ($i = 8; $i < ($size - 8); $i++) {
+            $bit = ($i % 2) === 0 ? 1 : 0;
             $matrix[6][$i] = $bit;
             $reserved[6][$i] = true;
             $matrix[$i][6] = $bit;
@@ -622,7 +859,7 @@ final class TotpService
                 }
                 for ($dr = -2; $dr <= 2; $dr++) {
                     for ($dc = -2; $dc <= 2; $dc++) {
-                        $val = (max(abs($dr), abs($dc)) === 2 || ($dr === 0 && $dc === 0)) ? 1 : 0;
+                        $val = max(abs($dr), abs($dc)) === 2 || $dr === 0 && $dc === 0 ? 1 : 0;
                         $matrix[$rCenter + $dr][$cCenter + $dc] = $val;
                         $reserved[$rCenter + $dr][$cCenter + $dc] = true;
                     }
@@ -631,8 +868,8 @@ final class TotpService
         }
 
         // Dark module
-        $matrix[4 * $version + 9][8] = 1;
-        $reserved[4 * $version + 9][8] = true;
+        $matrix[(4 * $version) + 9][8] = 1;
+        $reserved[(4 * $version) + 9][8] = true;
 
         // Reserve format info strips
         for ($i = 0; $i < 9; $i++) {
@@ -669,7 +906,7 @@ final class TotpService
                 $col = 5;
             }
             for ($i = 0; $i < $size; $i++) {
-                $r = $up ? ($size - 1 - $i) : $i;
+                $r = $up ? $size - 1 - $i : $i;
                 for ($d = 0; $d < 2; $d++) {
                     $c = $col - $d;
                     if (!$reserved[$r][$c]) {
@@ -684,7 +921,7 @@ final class TotpService
         // Apply Mask 0 ((r + c) % 2 === 0) and write ECC-L format bits
         for ($r = 0; $r < $size; $r++) {
             for ($c = 0; $c < $size; $c++) {
-                if (!$reserved[$r][$c] && (($r + $c) % 2 === 0)) {
+                if (!$reserved[$r][$c] && (($r + $c) % 2) === 0) {
                     $matrix[$r][$c] ^= 1;
                 }
             }
@@ -726,7 +963,13 @@ final class TotpService
                 $inOuter = $dr >= 0 && $dr <= 6 && $dc >= 0 && $dc <= 6;
                 $val = 0;
                 if ($inOuter) {
-                    if ($dr === 0 || $dr === 6 || $dc === 0 || $dc === 6 || ($dr >= 2 && $dr <= 4 && $dc >= 2 && $dc <= 4)) {
+                    if (
+                        $dr === 0
+                        || $dr === 6
+                        || $dc === 0
+                        || $dc === 6
+                        || $dr >= 2 && $dr <= 4 && $dc >= 2 && $dc <= 4
+                    ) {
                         $val = 1;
                     }
                 }
@@ -765,7 +1008,7 @@ final class TotpService
             $lead = $byte ^ (int) array_shift($res);
             $res[] = 0;
             for ($i = 0; $i < $ecCount; $i++) {
-                $res[$i] ^= self::gfMul($gen[$i + 1], $lead);
+                $res[$i] ^= self::gfMul($gen[$i + 1] ?? 0, $lead);
             }
         }
 
@@ -811,7 +1054,7 @@ final class TotpService
         $d = $version << 12;
         for ($i = 17; $i >= 12; $i--) {
             if (($d & (1 << $i)) !== 0) {
-                $d ^= (0x1F25 << ($i - 12));
+                $d ^= 0x1F25 << ($i - 12);
             }
         }
 

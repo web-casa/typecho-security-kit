@@ -117,7 +117,11 @@ abstract class TypechoSqliteTestCase extends TestCase
             'archive' => ['url' => '/blog/', 'widget' => '\Widget\Archive', 'action' => 'render'],
             'do' => ['url' => '/action/[action:alpha]', 'widget' => '\Widget\Action', 'action' => 'action'],
             'post' => ['url' => '/archives/[cid:digital]/', 'widget' => '\Widget\Archive', 'action' => 'render'],
-            'feedback' => ['url' => '/[permalink:string]/[type:alpha]', 'widget' => '\Widget\Feedback', 'action' => 'action'],
+            'feedback' => [
+                'url' => '/[permalink:string]/[type:alpha]',
+                'widget' => '\Widget\Feedback',
+                'action' => 'action'
+            ],
             'page' => ['url' => '/[slug].html', 'widget' => '\Widget\Archive', 'action' => 'render']
         ];
 
@@ -145,10 +149,7 @@ abstract class TypechoSqliteTestCase extends TestCase
         ];
 
         foreach (array_merge($defaults, $overrides) as $name => $val) {
-            $this->db->query(
-                $this->db->insert('table.options')
-                    ->rows(['name' => $name, 'user' => 0, 'value' => $val])
-            );
+            $this->db->query($this->db->insert('table.options')->rows(['name' => $name, 'user' => 0, 'value' => $val]));
         }
 
         $options = Options::alloc();
@@ -162,23 +163,22 @@ abstract class TypechoSqliteTestCase extends TestCase
 
     protected function seedUser(string $name, string $password, string $group = 'administrator', string $mail = ''): int
     {
-        $email = $mail !== '' ? $mail : ($name . '@example.com');
+        $email = $mail !== '' ? $mail : $name . '@example.com';
         $hash = Common::hash($password);
-        $uid = $this->db->query(
-            $this->db->insert('table.users')
-                ->rows([
-                    'name' => $name,
-                    'password' => $hash,
-                    'mail' => $email,
-                    'url' => 'https://example.com',
-                    'screenName' => $name,
-                    'created' => time(),
-                    'activated' => time(),
-                    'logged' => time(),
-                    'group' => $group,
-                    'authCode' => 'initial-auth-code-' . $name
-                ])
-        );
+        $uid = $this->db->query($this->db
+            ->insert('table.users')
+            ->rows([
+                'name' => $name,
+                'password' => $hash,
+                'mail' => $email,
+                'url' => 'https://example.com',
+                'screenName' => $name,
+                'created' => time(),
+                'activated' => time(),
+                'logged' => time(),
+                'group' => $group,
+                'authCode' => 'initial-auth-code-' . $name
+            ]));
 
         return (int) $uid;
     }

@@ -43,7 +43,7 @@ final class ChallengeService
     /**
      * Evaluates passive signals without hard-blocking innocent privacy browsers.
      *
-     * @param array<string, mixed> $post
+     * @param array<array-key, mixed> $post
      * @param array<string, mixed>|null $server
      * @return array{riskScore: int, reasons: array<int, string>}
      */
@@ -75,17 +75,24 @@ final class ChallengeService
             $reasons[] = 'missing_ts_token';
         } else {
             $parts = explode('.', $token, 2);
-            $key = Support::deriveKey('passive_' . $scope, $options);
-            if (count($parts) === 2 && ctype_digit($parts[0]) && $key !== '') {
+            $candidates = Support::deriveKeyCandidates('passive_' . $scope, $options);
+            if (count($parts) === 2 && ctype_digit($parts[0]) && count($candidates) > 0) {
                 $issued = (int) $parts[0];
-                $expected = substr(hash_hmac('sha256', $scope . '|' . $issued, $key), 0, 32);
-                if (!hash_equals($expected, $parts[1])) {
+                $sigOk = false;
+                foreach ($candidates as $cand) {
+                    $expected = substr(hash_hmac('sha256', $scope . '|' . $issued, $cand['key']), 0, 32);
+                    if (hash_equals($expected, $parts[1])) {
+                        $sigOk = true;
+                        break;
+                    }
+                }
+                if (!$sigOk) {
                     $score += 35;
                     $reasons[] = 'invalid_ts_sig';
                 } elseif (($tsNow - $issued) < $minSeconds) {
                     $score += 40;
                     $reasons[] = 'submitted_too_fast';
-                } elseif (($tsNow - $issued) > 86400 * 3) {
+                } elseif (($tsNow - $issued) > (86400 * 8)) {
                     $score += 10;
                     $reasons[] = 'stale_ts_token';
                 }
@@ -129,7 +136,9 @@ final class ChallengeService
         $expires = ($now ?? time()) + max(60, min(900, $ttlSeconds));
         $nonce = Support::randomHex(16);
         $salt = $nonce . '?expires=' . $expires . '&scope=' . $safeScope . '&max=' . $safeMax . '&';
-        $secretNumber = $fixedSecretNumber !== null ? max(0, min($safeMax, $fixedSecretNumber)) : random_int(1000, $safeMax);
+        $secretNumber = $fixedSecretNumber !== null
+            ? max(0, min($safeMax, $fixedSecretNumber))
+            : random_int(1000, $safeMax);
 
         $challenge = hash('sha256', $salt . (string) $secretNumber);
         $scopedKey = self::derivePowKey($expires, $safeScope, $safeMax, $options);
@@ -179,7 +188,11 @@ final class ChallengeService
         $signature = isset($data['signature']) && is_string($data['signature']) ? strtolower($data['signature']) : '';
         $numberRaw = $data['number'] ?? null;
 
-        if ($algorithm !== 'SHA-256' || preg_match('/^[a-f0-9]{64}$/', $challenge) !== 1 || preg_match('/^[a-f0-9]{64}$/', $signature) !== 1) {
+        if (
+            $algorithm !== 'SHA-256'
+            || preg_match('/^[a-f0-9]{64}$/', $challenge) !== 1
+            || preg_match('/^[a-f0-9]{64}$/', $signature) !== 1
+        ) {
             return ['ok' => false, 'code' => 'invalid_fields', 'message' => '验证参数不合法。'];
         }
         if (!is_int($numberRaw) && !(is_string($numberRaw) && ctype_digit($numberRaw))) {
@@ -235,18 +248,17 @@ final class ChallengeService
         $replayKey = 'pow:' . hash('sha256', $challenge . '|' . $salt);
         try {
             $dbInstance = $db ?? Db::get();
-            $dbInstance->query(
-                $dbInstance->insert('table.securitykit_states')
-                    ->rows([
-                        'state_key' => $replayKey,
-                        'category' => 'pow',
-                        'owner_uid' => 0,
-                        'step_counter' => 1,
-                        'payload' => $safeScope,
-                        'expires_at' => $expires + 60,
-                        'created_at' => $tsNow
-                    ])
-            );
+            $dbInstance->query($dbInstance
+                ->insert('table.securitykit_states')
+                ->rows([
+                    'state_key' => $replayKey,
+                    'category' => 'pow',
+                    'owner_uid' => 0,
+                    'step_counter' => 1,
+                    'payload' => $safeScope,
+                    'expires_at' => $expires + 60,
+                    'created_at' => $tsNow
+                ]));
         } catch (\Throwable $e) {
             return ['ok' => false, 'code' => 'replayed', 'message' => '该验证凭据已被使用，请刷新后重试。'];
         }
@@ -270,7 +282,11 @@ final class ChallengeService
     ): array {
         $cleanToken = Support::trim($token);
         if ($cleanToken === '') {
-            return ['state' => 'fail', 'code' => 'missing_token', 'message' => '请先完成 Cloudflare Turnstile 人机验证。'];
+            return [
+                'state' => 'fail',
+                'code' => 'missing_token',
+                'message' => '请先完成 Cloudflare Turnstile 人机验证。'
+            ];
         }
         if (strlen($cleanToken) > 2048) {
             return ['state' => 'fail', 'code' => 'token_too_long', 'message' => 'Turnstile 令牌长度异常。'];
@@ -292,7 +308,12 @@ final class ChallengeService
             $resp = self::postTurnstileHttps($postFields);
         }
 
-        if (!is_array($resp) || ($resp['ok'] ?? false) !== true || (int) ($resp['status'] ?? 0) >= 500 || (int) ($resp['status'] ?? 0) === 0) {
+        if (
+            !is_array($resp)
+            || ($resp['ok'] ?? false) !== true
+            || (int) ($resp['status'] ?? 0) >= 500
+            || (int) ($resp['status'] ?? 0) === 0
+        ) {
             return ['state' => 'unavailable', 'code' => 'network_error', 'message' => 'Turnstile 验证服务暂不可达。'];
         }
 
@@ -307,7 +328,9 @@ final class ChallengeService
         }
 
         if ($expectedHost !== '') {
-            $respHost = isset($json['hostname']) && is_string($json['hostname']) ? strtolower(Support::trim($json['hostname'])) : '';
+            $respHost = isset($json['hostname']) && is_string($json['hostname'])
+                ? strtolower(Support::trim($json['hostname']))
+                : '';
             if ($respHost !== '' && $respHost !== strtolower($expectedHost)) {
                 return ['state' => 'fail', 'code' => 'hostname_mismatch', 'message' => 'Turnstile 域名校验不匹配。'];
             }
@@ -321,8 +344,12 @@ final class ChallengeService
      *
      * @param array<string, mixed> $config
      */
-    public static function renderFormMarkup(string $scope, array $config, string $challengeEndpointUrl, ?Options $options = null): string
-    {
+    public static function renderFormMarkup(
+        string $scope,
+        array $config,
+        string $challengeEndpointUrl,
+        ?Options $options = null
+    ): string {
         $safeScope = $scope === 'login' ? 'login' : 'comment';
         $modeKey = $safeScope === 'login' ? 'loginChallengeMode' : 'commentGuardMode';
         $mode = (string) ($config[$modeKey] ?? 'passive');
@@ -331,30 +358,59 @@ final class ChallengeService
         }
 
         $tsToken = Support::escHtml(self::createPassiveToken($safeScope, null, $options));
-        $html = '<input type="hidden" name="' . self::TS_FIELD . '" value="' . $tsToken . '">'
+        $html =
+            '<input type="hidden" name="'
+            . self::TS_FIELD
+            . '" value="'
+            . $tsToken
+            . '">'
             . '<div style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden;" aria-hidden="true">'
-            . '<label>Website <input type="text" name="' . self::HP_FIELD . '" value="" tabindex="-1" autocomplete="off"></label>'
+            . '<label>Website <input type="text" name="'
+            . self::HP_FIELD
+            . '" value="" tabindex="-1" autocomplete="off"></label>'
             . '</div>';
 
         if ($mode === 'pow') {
             $uiMode = (string) ($config[$safeScope === 'login' ? 'loginPowUi' : 'commentPowUi'] ?? 'auto');
             $safeUrl = Support::escUrl($challengeEndpointUrl);
             $widgetId = 'sk-pow-' . $safeScope;
-            $labelText = $uiMode === 'auto' ? '本地安全校验准备就绪（无感自动完成）' : '点击完成本地安全校验（无需拼图）';
-            $html .= '<div class="sk-pow-box" id="' . $widgetId . '" data-sk-pow-url="' . $safeUrl . '"'
-                . ' data-sk-pow-scope="' . $safeScope . '" data-sk-pow-ui="' . Support::escHtml($uiMode) . '"'
+            $labelText = $uiMode === 'auto'
+                ? '本地安全校验准备就绪（无感自动完成）'
+                : '点击完成本地安全校验（无需拼图）';
+            $html .=
+                '<div class="sk-pow-box" id="'
+                . $widgetId
+                . '" data-sk-pow-url="'
+                . $safeUrl
+                . '"'
+                . ' data-sk-pow-scope="'
+                . $safeScope
+                . '" data-sk-pow-ui="'
+                . Support::escHtml($uiMode)
+                . '"'
                 . ' style="margin:10px 0;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;background:#f9fafb;'
                 . 'font-size:13px;color:#374151;display:flex;align-items:center;gap:8px;">'
-                . '<input type="hidden" name="' . self::POW_FIELD . '" value="">'
-                . ($uiMode === 'checkbox' ? '<input type="checkbox" class="sk-pow-cb" aria-label="安全验证">' : '<span class="sk-pow-dot" style="width:8px;height:8px;border-radius:50%;background:#10b981;display:inline-block;"></span>')
-                . '<span class="sk-pow-status" aria-live="polite">' . Support::escHtml($labelText) . '</span>'
+                . '<input type="hidden" name="'
+                . self::POW_FIELD
+                . '" value="">'
+                . (
+                    $uiMode === 'checkbox'
+                        ? '<input type="checkbox" class="sk-pow-cb" aria-label="安全验证">'
+                        : '<span class="sk-pow-dot" style="width:8px;height:8px;border-radius:50%;background:#10b981;display:inline-block;"></span>'
+                )
+                . '<span class="sk-pow-status" aria-live="polite">'
+                . Support::escHtml($labelText)
+                . '</span>'
                 . '</div>'
                 . self::powInlineScript();
         } elseif ($mode === 'turnstile') {
             $siteKey = Support::escHtml((string) ($config['turnstileSiteKey'] ?? ''));
             if ($siteKey !== '') {
-                $html .= '<div class="cf-turnstile" data-sitekey="' . $siteKey . '" style="margin:10px 0;"></div>'
-                    . '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>';
+                $html .=
+                    '<div class="cf-turnstile" data-sitekey="'
+                    . $siteKey
+                    . '" style="margin:10px 0;"></div>'
+                    . '<script data-no-delay="1" src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>';
             }
         }
 
@@ -368,64 +424,64 @@ final class ChallengeService
     private static function powInlineScript(): string
     {
         return <<<'HTML'
-<script>
-(function(){
-  if (window.__skPowInit) return; window.__skPowInit = true;
-  function rrot(n,x){return (x>>>n)|(x<<(32-n));}
-  function sha256Hex(str){
-    var bytes=[]; for(var i=0;i<str.length;i++){var c=str.charCodeAt(i); if(c<128)bytes.push(c); else if(c<2048)bytes.push((c>>6)|192,(c&63)|128); else bytes.push((c>>12)|224,((c>>6)&63)|128,(c&63)|128);}
-    var K=[1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298];
-    var H=[1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225];
-    var bitLen=bytes.length*8; bytes.push(128); while((bytes.length%64)!==56)bytes.push(0);
-    var hi=Math.floor(bitLen/4294967296), lo=bitLen>>>0;
-    bytes.push((hi>>>24)&255,(hi>>>16)&255,(hi>>>8)&255,hi&255,(lo>>>24)&255,(lo>>>16)&255,(lo>>>8)&255,lo&255);
-    var W=new Array(64);
-    for(var j=0;j<bytes.length;j+=64){
-      for(var t=0;t<16;t++) W[t]=(bytes[j+t*4]<<24)|(bytes[j+t*4+1]<<16)|(bytes[j+t*4+2]<<8)|bytes[j+t*4+3];
-      for(t=16;t<64;t++){var s0=rrot(7,W[t-15])^rrot(18,W[t-15])^(W[t-15]>>>3); var s1=rrot(17,W[t-2])^rrot(19,W[t-2])^(W[t-2]>>>10); W[t]=(W[t-16]+s0+W[t-7]+s1)>>>0;}
-      var a=H[0],b=H[1],c0=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
-      for(t=0;t<64;t++){var S1=rrot(6,e)^rrot(11,e)^rrot(25,e); var ch=(e&f)^((~e)&g); var temp1=(h+S1+ch+K[t]+W[t])>>>0; var S0=rrot(2,a)^rrot(13,a)^rrot(22,a); var maj=(a&b)^(a&c0)^(b&c0); var temp2=(S0+maj)>>>0; h=g;g=f;f=e;e=(d+temp1)>>>0;d=c0;c0=b;b=a;a=(temp1+temp2)>>>0;}
-      H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b)>>>0;H[2]=(H[2]+c0)>>>0;H[3]=(H[3]+d)>>>0;H[4]=(H[4]+e)>>>0;H[5]=(H[5]+f)>>>0;H[6]=(H[6]+g)>>>0;H[7]=(H[7]+h)>>>0;
-    }
-    return H.map(function(v){return ('00000000'+v.toString(16)).slice(-8);}).join('');
-  }
-  async function solve(box){
-    var url=box.getAttribute('data-sk-pow-url'), input=box.querySelector('input[name="altcha"]'), st=box.querySelector('.sk-pow-status'), cb=box.querySelector('.sk-pow-cb');
-    if(!url||!input||box.getAttribute('data-sk-busy')==='1') return false;
-    box.setAttribute('data-sk-busy','1'); st.textContent='正在进行本地安全校验…';
-    try{
-      var r=await fetch(url,{credentials:'same-origin',cache:'no-store'});
-      if(!r.ok) throw new Error('HTTP '+r.status);
-      var ch=await r.json(); var found=-1;
-      if(window.crypto&&crypto.subtle&&typeof Worker!=='undefined'&&typeof Blob!=='undefined'){
-        var wCode="self.onmessage=async function(e){var d=e.data,enc=new TextEncoder();for(var n=0;n<=d.maxnumber;n++){var buf=await crypto.subtle.digest('SHA-256',enc.encode(d.salt+n));var a=new Uint8Array(buf),h='';for(var i=0;i<a.length;i++)h+=(a[i]<16?'0':'')+a[i].toString(16);if(h===d.challenge){self.postMessage(n);return;}}self.postMessage(-1);};";
-        var blob=new Blob([wCode],{type:'application/javascript'}), wUrl=URL.createObjectURL(blob), w=new Worker(wUrl);
-        found=await new Promise(function(res){w.onmessage=function(ev){w.terminate();URL.revokeObjectURL(wUrl);res(ev.data);};w.onerror=function(){w.terminate();URL.revokeObjectURL(wUrl);res(-1);};w.postMessage(ch);});
-      }
-      if(found<0){for(var n=0;n<=ch.maxnumber;n++){if(sha256Hex(ch.salt+n)===ch.challenge){found=n;break;}}}
-      if(found<0) throw new Error('solve failed');
-      input.value=btoa(JSON.stringify({algorithm:ch.algorithm,challenge:ch.challenge,number:found,salt:ch.salt,signature:ch.signature}));
-      box.setAttribute('data-sk-done','1'); st.textContent='本地安全校验已通过'; if(cb){cb.checked=true;cb.disabled=true;}
-      return true;
-    }catch(err){st.textContent='安全校验失败，请重试';if(cb)cb.checked=false;return false;}
-    finally{box.setAttribute('data-sk-busy','0');}
-  }
-  document.addEventListener('DOMContentLoaded',function(){
-    document.querySelectorAll('.sk-pow-box').forEach(function(box){
-      var ui=box.getAttribute('data-sk-pow-ui'), cb=box.querySelector('.sk-pow-cb'), form=box.closest('form');
-      if(cb){cb.addEventListener('change',function(){if(cb.checked)solve(box);});}
-      if(ui==='auto'&&form){
-        var started=false;
-        form.addEventListener('focusin',function(){if(!started){started=true;solve(box);}});
-        form.addEventListener('submit',function(ev){
-          if(box.getAttribute('data-sk-done')!=='1'){ev.preventDefault();solve(box).then(function(ok){if(ok)form.submit();});}
-        });
-      }
-    });
-  });
-})();
-</script>
-HTML;
+            <script data-no-delay="1">
+            (function(){
+              if (window.__skPowInit) return; window.__skPowInit = true;
+              function rrot(n,x){return (x>>>n)|(x<<(32-n));}
+              function sha256Hex(str){
+                var bytes=[]; for(var i=0;i<str.length;i++){var c=str.charCodeAt(i); if(c<128)bytes.push(c); else if(c<2048)bytes.push((c>>6)|192,(c&63)|128); else bytes.push((c>>12)|224,((c>>6)&63)|128,(c&63)|128);}
+                var K=[1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298];
+                var H=[1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225];
+                var bitLen=bytes.length*8; bytes.push(128); while((bytes.length%64)!==56)bytes.push(0);
+                var hi=Math.floor(bitLen/4294967296), lo=bitLen>>>0;
+                bytes.push((hi>>>24)&255,(hi>>>16)&255,(hi>>>8)&255,hi&255,(lo>>>24)&255,(lo>>>16)&255,(lo>>>8)&255,lo&255);
+                var W=new Array(64);
+                for(var j=0;j<bytes.length;j+=64){
+                  for(var t=0;t<16;t++) W[t]=(bytes[j+t*4]<<24)|(bytes[j+t*4+1]<<16)|(bytes[j+t*4+2]<<8)|bytes[j+t*4+3];
+                  for(t=16;t<64;t++){var s0=rrot(7,W[t-15])^rrot(18,W[t-15])^(W[t-15]>>>3); var s1=rrot(17,W[t-2])^rrot(19,W[t-2])^(W[t-2]>>>10); W[t]=(W[t-16]+s0+W[t-7]+s1)>>>0;}
+                  var a=H[0],b=H[1],c0=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+                  for(t=0;t<64;t++){var S1=rrot(6,e)^rrot(11,e)^rrot(25,e); var ch=(e&f)^((~e)&g); var temp1=(h+S1+ch+K[t]+W[t])>>>0; var S0=rrot(2,a)^rrot(13,a)^rrot(22,a); var maj=(a&b)^(a&c0)^(b&c0); var temp2=(S0+maj)>>>0; h=g;g=f;f=e;e=(d+temp1)>>>0;d=c0;c0=b;b=a;a=(temp1+temp2)>>>0;}
+                  H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b)>>>0;H[2]=(H[2]+c0)>>>0;H[3]=(H[3]+d)>>>0;H[4]=(H[4]+e)>>>0;H[5]=(H[5]+f)>>>0;H[6]=(H[6]+g)>>>0;H[7]=(H[7]+h)>>>0;
+                }
+                return H.map(function(v){return ('00000000'+v.toString(16)).slice(-8);}).join('');
+              }
+              async function solve(box){
+                var url=box.getAttribute('data-sk-pow-url'), input=box.querySelector('input[name="altcha"]'), st=box.querySelector('.sk-pow-status'), cb=box.querySelector('.sk-pow-cb');
+                if(!url||!input||box.getAttribute('data-sk-busy')==='1') return false;
+                box.setAttribute('data-sk-busy','1'); st.textContent='正在进行本地安全校验…';
+                try{
+                  var r=await fetch(url,{credentials:'same-origin',cache:'no-store'});
+                  if(!r.ok) throw new Error('HTTP '+r.status);
+                  var ch=await r.json(); var found=-1;
+                  if(window.crypto&&crypto.subtle&&typeof Worker!=='undefined'&&typeof Blob!=='undefined'){
+                    var wCode="self.onmessage=async function(e){var d=e.data,enc=new TextEncoder();for(var n=0;n<=d.maxnumber;n++){var buf=await crypto.subtle.digest('SHA-256',enc.encode(d.salt+n));var a=new Uint8Array(buf),h='';for(var i=0;i<a.length;i++)h+=(a[i]<16?'0':'')+a[i].toString(16);if(h===d.challenge){self.postMessage(n);return;}}self.postMessage(-1);};";
+                    var blob=new Blob([wCode],{type:'application/javascript'}), wUrl=URL.createObjectURL(blob), w=new Worker(wUrl);
+                    found=await new Promise(function(res){w.onmessage=function(ev){w.terminate();URL.revokeObjectURL(wUrl);res(ev.data);};w.onerror=function(){w.terminate();URL.revokeObjectURL(wUrl);res(-1);};w.postMessage(ch);});
+                  }
+                  if(found<0){for(var n=0;n<=ch.maxnumber;n++){if(sha256Hex(ch.salt+n)===ch.challenge){found=n;break;}}}
+                  if(found<0) throw new Error('solve failed');
+                  input.value=btoa(JSON.stringify({algorithm:ch.algorithm,challenge:ch.challenge,number:found,salt:ch.salt,signature:ch.signature}));
+                  box.setAttribute('data-sk-done','1'); st.textContent='本地安全校验已通过'; if(cb){cb.checked=true;cb.disabled=true;}
+                  return true;
+                }catch(err){st.textContent='安全校验失败，请重试';if(cb)cb.checked=false;return false;}
+                finally{box.setAttribute('data-sk-busy','0');}
+              }
+              document.addEventListener('DOMContentLoaded',function(){
+                document.querySelectorAll('.sk-pow-box').forEach(function(box){
+                  var ui=box.getAttribute('data-sk-pow-ui'), cb=box.querySelector('.sk-pow-cb'), form=box.closest('form');
+                  if(cb){cb.addEventListener('change',function(){if(cb.checked)solve(box);});}
+                  if(ui==='auto'&&form){
+                    var started=false;
+                    form.addEventListener('focusin',function(){if(!started){started=true;solve(box);}});
+                    form.addEventListener('submit',function(ev){
+                      if(box.getAttribute('data-sk-done')!=='1'){ev.preventDefault();solve(box).then(function(ok){if(ok)form.submit();});}
+                    });
+                  }
+                });
+              });
+            })();
+            </script>
+            HTML;
     }
 
     private static function derivePowKey(int $expires, string $scope, int $maxNumber, ?Options $options): string

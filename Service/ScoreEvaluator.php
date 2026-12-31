@@ -38,9 +38,10 @@ final class ScoreEvaluator
             'waf',
             '应用层防火墙 (WAF)',
             18,
-            (string) ($config['enabled'] ?? '1') === '1' && in_array((string) ($config['wafMode'] ?? 'balanced'), ['balanced', 'strict'], true)
+            (string) ($config['enabled'] ?? '1') === '1'
+            && in_array((string) ($config['wafMode'] ?? 'balanced'), ['balanced', 'strict'], true)
                 ? 18
-                : (((string) ($config['wafMode'] ?? '') === 'observe') ? 10 : 0),
+                : ((string) ($config['wafMode'] ?? '') === 'observe' ? 10 : 0),
             (string) ($config['wafMode'] ?? '') === 'observe'
                 ? '当前为观察模式，确认无误报后可切换为均衡拦截。'
                 : '均衡拦截常见 SQLi/XSS/LFI/RCE/敏感探测载荷，并自动豁免已授权编辑器正文。',
@@ -62,7 +63,7 @@ final class ScoreEvaluator
             12,
             (string) ($config['xmlrpcMode'] ?? 'disable_all') === 'disable_all'
                 ? 12
-                : (((string) ($config['xmlrpcMode'] ?? '') === 'disable_pingback') ? 9 : 0),
+                : ((string) ($config['xmlrpcMode'] ?? '') === 'disable_pingback' ? 9 : 0),
             '关闭未使用的 XML-RPC 或前置拦截 Pingback / multicall 可大幅降低爆破与 SSRF 风险。',
             'basic'
         );
@@ -108,7 +109,9 @@ final class ScoreEvaluator
             'HTTPS 加密传输',
             5,
             $isHttps ? 5 : 0,
-            $isHttps ? '当前连接已启用 HTTPS，可安全启用 30 天信任设备 Cookie。' : '建议全站启用 HTTPS，以保护后台会话、门禁与 2FA 令牌安全。',
+            $isHttps
+                ? '当前连接已启用 HTTPS，可安全启用 30 天信任设备 Cookie。'
+                : '建议全站启用 HTTPS，以保护后台会话、门禁与 2FA 令牌安全。',
             'basic'
         );
 
@@ -117,7 +120,9 @@ final class ScoreEvaluator
             '管理员 TOTP 两步验证',
             10,
             $hasTotp ? 10 : 0,
-            $hasTotp ? '当前管理员已启用零泄漏前置两步验证（含离线恢复码）。' : '推荐在高级模式绑定纯本地 TOTP 动态验证器，HTTPS 下支持 30 天信任设备。',
+            $hasTotp
+                ? '当前管理员已启用零泄漏前置两步验证（含离线恢复码）。'
+                : '推荐在高级模式绑定纯本地 TOTP 动态验证器，HTTPS 下支持 30 天信任设备。',
             'advanced'
         );
 
@@ -126,7 +131,9 @@ final class ScoreEvaluator
             '核心文件完整性基线',
             5,
             $baselineMeta['hasBaseline'] ? 5 : 0,
-            $baselineMeta['hasBaseline'] ? '已建立 SHA-256 核心基线，可在体检页随时复查变更。' : '建议前往「完整性体检」建立当前站点核心文件基线。',
+            $baselineMeta['hasBaseline']
+                ? '已建立 SHA-256 核心基线，可在体检页随时复查变更。'
+                : '建议前往「完整性体检」建立当前站点核心文件基线。',
             'inter'
         );
 
@@ -136,7 +143,9 @@ final class ScoreEvaluator
             '最近体检状态',
             5,
             $scanIssues === 0 ? 5 : ($scanIssues > 0 ? 2 : 0),
-            $scanIssues === 0 ? '最近一次只读体检未发现异常。' : ($scanIssues > 0 ? '存在待核实风险项，请前往「完整性体检」逐项确认。' : '尚未执行过站点完整性体检。'),
+            $scanIssues === 0
+                ? '最近一次只读体检未发现异常。'
+                : ($scanIssues > 0 ? '存在待核实风险项，请前往「完整性体检」逐项确认。' : '尚未执行过站点完整性体检。'),
             'inter'
         );
 

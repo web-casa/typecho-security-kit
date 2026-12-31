@@ -109,7 +109,17 @@ final class LoginTotpAndChallengeTest extends TypechoSqliteTestCase
         $this->assertStringNotContainsString('https://', $svg);
         $this->assertStringNotContainsString('src=', $svg);
         $this->assertStringNotContainsString('href=', $svg);
-        $this->assertSame('', (string) preg_replace('#xmlns="http://www\.w3\.org/2000/svg"#', '', $svg) === $svg ? '' : (strpos((string) preg_replace('#xmlns="http://www\.w3\.org/2000/svg"#', '', $svg), 'http://') === false ? '' : 'EXT_URL'));
+        $this->assertSame(
+            '',
+            (string) preg_replace('#xmlns="http://www\.w3\.org/2000/svg"#', '', $svg) === $svg
+                ? ''
+                : (
+                    strpos((string) preg_replace('#xmlns="http://www\.w3\.org/2000/svg"#', '', $svg), 'http://')
+                    === false
+                            ? ''
+                            : 'EXT_URL'
+                )
+        );
         $matrix = TotpService::buildQrMatrix($uri);
         $this->assertGreaterThanOrEqual(21, count($matrix));
         $this->assertSame(1, $matrix[0][0]); // Finder top-left
@@ -162,7 +172,12 @@ final class LoginTotpAndChallengeTest extends TypechoSqliteTestCase
 
         // Passive token issued with Options matches verifier called without Options.
         $passiveTok = ChallengeService::createPassiveToken('comment', $now - 5, \Widget\Options::alloc());
-        $passiveRes = ChallengeService::evaluatePassive([ChallengeService::TS_FIELD => $passiveTok, ChallengeService::HP_FIELD => ''], 'comment', 2, $now);
+        $passiveRes = ChallengeService::evaluatePassive(
+            [ChallengeService::TS_FIELD => $passiveTok, ChallengeService::HP_FIELD => ''],
+            'comment',
+            2,
+            $now
+        );
         $this->assertNotContains('invalid_ts_sig', $passiveRes['reasons']);
 
         // Wrong solution rejected.
@@ -186,27 +201,51 @@ final class LoginTotpAndChallengeTest extends TypechoSqliteTestCase
         $this->assertSame('fail', $missing['state']);
 
         // Rejected token ALWAYS fails closed.
-        $rejected = ChallengeService::verifyTurnstile('bad-tok', 'sec', '203.0.113.1', 'example.com', static function (): array {
-            return ['ok' => true, 'status' => 200, 'body' => '{"success":false}'];
-        });
+        $rejected = ChallengeService::verifyTurnstile(
+            'bad-tok',
+            'sec',
+            '203.0.113.1',
+            'example.com',
+            static function (): array {
+                return ['ok' => true, 'status' => 200, 'body' => '{"success":false}'];
+            }
+        );
         $this->assertSame('fail', $rejected['state']);
 
         // Hostname mismatch fails closed.
-        $wrongHost = ChallengeService::verifyTurnstile('tok', 'sec', '203.0.113.1', 'example.com', static function (): array {
-            return ['ok' => true, 'status' => 200, 'body' => '{"success":true,"hostname":"evil.example"}'];
-        });
+        $wrongHost = ChallengeService::verifyTurnstile(
+            'tok',
+            'sec',
+            '203.0.113.1',
+            'example.com',
+            static function (): array {
+                return ['ok' => true, 'status' => 200, 'body' => '{"success":true,"hostname":"evil.example"}'];
+            }
+        );
         $this->assertSame('fail', $wrongHost['state']);
 
         // Valid pass.
-        $pass = ChallengeService::verifyTurnstile('tok', 'sec', '203.0.113.1', 'example.com', static function (): array {
-            return ['ok' => true, 'status' => 200, 'body' => '{"success":true,"hostname":"example.com"}'];
-        });
+        $pass = ChallengeService::verifyTurnstile(
+            'tok',
+            'sec',
+            '203.0.113.1',
+            'example.com',
+            static function (): array {
+                return ['ok' => true, 'status' => 200, 'body' => '{"success":true,"hostname":"example.com"}'];
+            }
+        );
         $this->assertSame('pass', $pass['state']);
 
         // Network outage returns unavailable (distinct from fail).
-        $down = ChallengeService::verifyTurnstile('tok', 'sec', '203.0.113.1', 'example.com', static function (): array {
-            return ['ok' => false, 'status' => 0, 'body' => ''];
-        });
+        $down = ChallengeService::verifyTurnstile(
+            'tok',
+            'sec',
+            '203.0.113.1',
+            'example.com',
+            static function (): array {
+                return ['ok' => false, 'status' => 0, 'body' => ''];
+            }
+        );
         $this->assertSame('unavailable', $down['state']);
     }
 }

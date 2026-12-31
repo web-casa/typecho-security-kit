@@ -120,8 +120,8 @@ final class RouteInspector
     }
 
     /**
-     * @param array<string, mixed> $route
-     * @param array<int, string> $matches
+     * @param array<array-key, mixed> $route
+     * @param array<array-key, string> $matches
      */
     private static function extractActionFromRoute(array $route, array $matches, string $pathInfo): string
     {
@@ -144,10 +144,12 @@ final class RouteInspector
     {
         $lower = strtolower(self::normalizePath($pathInfo));
 
-        return $lower === '/feed'
+        return (
+            $lower === '/feed'
             || Support::startsWith($lower, '/feed/')
             || $lower === '/index.php/feed'
-            || Support::startsWith($lower, '/index.php/feed/');
+            || Support::startsWith($lower, '/index.php/feed/')
+        );
     }
 
     public static function isXmlRpcAction(?Request $request = null): bool

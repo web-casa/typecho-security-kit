@@ -267,9 +267,9 @@ final class WafEngine
      * after verifying authentic CMS login + role + exact action + CSRF token).
      *
      * @param array<string, mixed> $config
-     * @param array<string, mixed> $query
-     * @param array<string, mixed> $body
-     * @param array<string, mixed> $cookies
+     * @param array<array-key, mixed> $query
+     * @param array<array-key, mixed> $body
+     * @param array<array-key, mixed> $cookies
      * @param array<string, mixed> $headers
      * @param array<int, string> $exemptBodyFields
      * @return array{ruleId: string, family: string, severity: string, label: string, target: string, snippet: string}|null
@@ -362,7 +362,12 @@ final class WafEngine
             if (!isset($headers[$srvKey]) || !is_string($headers[$srvKey])) {
                 continue;
             }
-            $hit = self::matchValueAgainstRules($hLabel, self::normalizeValue($headers[$srvKey]), $activeRules, 'header');
+            $hit = self::matchValueAgainstRules(
+                $hLabel,
+                self::normalizeValue($headers[$srvKey]),
+                $activeRules,
+                'header'
+            );
             if ($hit !== null) {
                 return $hit;
             }
@@ -439,7 +444,7 @@ final class WafEngine
     }
 
     /**
-     * @param array<string, mixed> $input
+     * @param array<array-key, mixed> $input
      * @param array<int, array{label: string, value: string}> $out
      * @param array<int, string> $exemptTopKeys
      */
@@ -513,9 +518,16 @@ final class WafEngine
         if (is_string($raw) && Support::trim($raw) !== '') {
             $parts = preg_split('/[\r\n,]+/', $raw);
 
-            return is_array($parts) ? array_values(array_filter(array_map([Support::class, 'trim'], $parts), static function (string $s): bool {
-                return $s !== '';
-            })) : [];
+            return (
+                is_array($parts)
+                    ? array_values(array_filter(
+                        array_map([Support::class, 'trim'], $parts),
+                        static function (string $s): bool {
+                            return $s !== '';
+                        }
+                    ))
+                    : []
+            );
         }
 
         return [];

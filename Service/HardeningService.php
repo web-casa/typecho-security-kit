@@ -18,8 +18,27 @@ final class HardeningService
 {
     /** @var array<int, string> */
     private const DANGEROUS_EXTS = [
-        'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'pht', 'phps', 'phar',
-        'htaccess', 'htpasswd', 'ini', 'cgi', 'pl', 'py', 'rb', 'sh', 'asp', 'aspx', 'jsp'
+        'php',
+        'php3',
+        'php4',
+        'php5',
+        'php7',
+        'php8',
+        'phtml',
+        'pht',
+        'phps',
+        'phar',
+        'htaccess',
+        'htpasswd',
+        'ini',
+        'cgi',
+        'pl',
+        'py',
+        'rb',
+        'sh',
+        'asp',
+        'aspx',
+        'jsp'
     ];
 
     /** @var array<int, string> */
@@ -129,7 +148,12 @@ final class HardeningService
         $cleanName = basename(str_replace(['\\', "\0"], ['/', ''], $originalName));
         $lowerName = strtolower($cleanName);
 
-        if ($lowerName === '.htaccess' || $lowerName === '.htpasswd' || $lowerName === '.user.ini' || $lowerName === 'web.config') {
+        if (
+            $lowerName === '.htaccess'
+            || $lowerName === '.htpasswd'
+            || $lowerName === '.user.ini'
+            || $lowerName === 'web.config'
+        ) {
             return [
                 'blocked' => true,
                 'code' => 'upload_server_config',
@@ -152,7 +176,11 @@ final class HardeningService
             // Reject double extensions such as shell.php.jpg / shell.phtml.png.
             if (count($parts) >= 3) {
                 for ($i = 1, $last = count($parts) - 1; $i < $last; $i++) {
-                    if (in_array($parts[$i], ['php', 'php5', 'php7', 'php8', 'phtml', 'phar', 'pht', 'htaccess'], true)) {
+                    if (in_array(
+                        $parts[$i],
+                        ['php', 'php5', 'php7', 'php8', 'phtml', 'phar', 'pht', 'htaccess'],
+                        true
+                    )) {
                         return [
                             'blocked' => true,
                             'code' => 'upload_double_ext',
@@ -243,14 +271,15 @@ final class HardeningService
                 continue;
             }
             if (is_string($entry['name'])) {
+                /** @var array<string, mixed> $entry */
                 $out[] = $entry;
             } elseif (is_array($entry['name'])) {
                 foreach ($entry['name'] as $idx => $name) {
                     if (is_string($name)) {
                         $out[] = [
                             'name' => $name,
-                            'tmp_name' => is_array($entry['tmp_name'] ?? null) ? ($entry['tmp_name'][$idx] ?? '') : '',
-                            'error' => is_array($entry['error'] ?? null) ? ($entry['error'][$idx] ?? 0) : 0
+                            'tmp_name' => is_array($entry['tmp_name'] ?? null) ? $entry['tmp_name'][$idx] ?? '' : '',
+                            'error' => is_array($entry['error'] ?? null) ? $entry['error'][$idx] ?? 0 : 0
                         ];
                     }
                 }

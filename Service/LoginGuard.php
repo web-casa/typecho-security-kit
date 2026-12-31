@@ -113,7 +113,8 @@ final class LoginGuard
             $dbInstance = $db ?? Db::get();
             foreach ($keys as $key) {
                 $row = $dbInstance->fetchRow(
-                    $dbInstance->select('payload', 'expires_at')
+                    $dbInstance
+                        ->select('payload', 'expires_at')
                         ->from('table.securitykit_states')
                         ->where('state_key = ?', $key)
                         ->where('expires_at > ?', $ts)
@@ -178,7 +179,8 @@ final class LoginGuard
             $key = $target['key'];
             $limit = $target['limit'];
             $existing = $dbInstance->fetchRow(
-                $dbInstance->select('step_counter', 'payload', 'expires_at')
+                $dbInstance
+                    ->select('step_counter', 'payload', 'expires_at')
                     ->from('table.securitykit_states')
                     ->where('state_key = ?', $key)
                     ->limit(1)
@@ -206,23 +208,23 @@ final class LoginGuard
 
             if (is_array($existing)) {
                 $dbInstance->query(
-                    $dbInstance->update('table.securitykit_states')
+                    $dbInstance
+                        ->update('table.securitykit_states')
                         ->rows(['step_counter' => $count, 'payload' => $payload, 'expires_at' => $expires])
                         ->where('state_key = ?', $key)
                 );
             } else {
-                $dbInstance->query(
-                    $dbInstance->insert('table.securitykit_states')
-                        ->rows([
-                            'state_key' => $key,
-                            'category' => 'login_fail',
-                            'owner_uid' => 0,
-                            'step_counter' => $count,
-                            'payload' => $payload,
-                            'expires_at' => $expires,
-                            'created_at' => $ts
-                        ])
-                );
+                $dbInstance->query($dbInstance
+                    ->insert('table.securitykit_states')
+                    ->rows([
+                        'state_key' => $key,
+                        'category' => 'login_fail',
+                        'owner_uid' => 0,
+                        'step_counter' => $count,
+                        'payload' => $payload,
+                        'expires_at' => $expires,
+                        'created_at' => $ts
+                    ]));
             }
         }
 
@@ -234,10 +236,10 @@ final class LoginGuard
         $normAcc = strtolower(Support::trim($account));
         $dbInstance = $db ?? Db::get();
         if ($normAcc !== '') {
-            $dbInstance->query(
-                $dbInstance->delete('table.securitykit_states')
-                    ->where('state_key = ?', 'login_fail:pair:' . hash('sha256', $ip . '|' . $normAcc))
-            );
+            $dbInstance->query($dbInstance->delete('table.securitykit_states')->where(
+                'state_key = ?',
+                'login_fail:pair:' . hash('sha256', $ip . '|' . $normAcc)
+            ));
         }
     }
 
@@ -255,17 +257,11 @@ final class LoginGuard
         }
         $dbInstance = $db ?? Db::get();
         $user = $dbInstance->fetchRow(
-            $dbInstance->select()
-                ->from('table.users')
-                ->where('name = ?', $cleanName)
-                ->limit(1)
+            $dbInstance->select()->from('table.users')->where('name = ?', $cleanName)->limit(1)
         );
         if (!is_array($user) && strpos($cleanName, '@') !== false) {
             $user = $dbInstance->fetchRow(
-                $dbInstance->select()
-                    ->from('table.users')
-                    ->where('mail = ?', $cleanName)
-                    ->limit(1)
+                $dbInstance->select()->from('table.users')->where('mail = ?', $cleanName)->limit(1)
             );
         }
         if (!is_array($user) || !isset($user['password']) || !is_string($user['password'])) {
@@ -279,6 +275,8 @@ final class LoginGuard
         } else {
             $valid = Common::hashValidate($password, $stored);
         }
+
+        /** @var array<string, mixed> $user */
 
         return $valid ? $user : null;
     }
@@ -296,21 +294,29 @@ final class LoginGuard
         }
         $dbInstance = $db ?? Db::get();
         $user = $dbInstance->fetchRow(
-            $dbInstance->select('uid', 'name', 'mail', 'group')
+            $dbInstance
+                ->select('uid', 'name', 'mail', 'group')
                 ->from('table.users')
                 ->where('name = ?', $cleanName)
                 ->limit(1)
         );
         if (!is_array($user) && strpos($cleanName, '@') !== false) {
             $user = $dbInstance->fetchRow(
-                $dbInstance->select('uid', 'name', 'mail', 'group')
+                $dbInstance
+                    ->select('uid', 'name', 'mail', 'group')
                     ->from('table.users')
                     ->where('mail = ?', $cleanName)
                     ->limit(1)
             );
         }
 
-        return is_array($user) ? $user : null;
+        if (!is_array($user)) {
+            return null;
+        }
+
+        /** @var array<string, mixed> $user */
+
+        return $user;
     }
 
     /**
@@ -328,23 +334,22 @@ final class LoginGuard
         $token = Support::randomHex(24);
         $stateKey = '2fa_pending:' . hash('sha256', $token);
         $dbInstance = $db ?? Db::get();
-        $dbInstance->query(
-            $dbInstance->insert('table.securitykit_states')
-                ->rows([
-                    'state_key' => $stateKey,
-                    'category' => '2fa_pending',
-                    'owner_uid' => $uid,
-                    'step_counter' => 0,
-                    'payload' => Support::jsonEncode([
-                        'uid' => $uid,
-                        'remember' => $remember ? 1 : 0,
-                        'referer' => Support::truncateBytes($referer, 255),
-                        'ip' => $ip
-                    ]),
-                    'expires_at' => $ts + self::PENDING_2FA_TTL,
-                    'created_at' => $ts
-                ])
-        );
+        $dbInstance->query($dbInstance
+            ->insert('table.securitykit_states')
+            ->rows([
+                'state_key' => $stateKey,
+                'category' => '2fa_pending',
+                'owner_uid' => $uid,
+                'step_counter' => 0,
+                'payload' => Support::jsonEncode([
+                    'uid' => $uid,
+                    'remember' => $remember ? 1 : 0,
+                    'referer' => Support::truncateBytes($referer, 255),
+                    'ip' => $ip
+                ]),
+                'expires_at' => $ts + self::PENDING_2FA_TTL,
+                'created_at' => $ts
+            ]));
 
         return $token;
     }
@@ -362,7 +367,8 @@ final class LoginGuard
         }
         $dbInstance = $db ?? Db::get();
         $row = $dbInstance->fetchRow(
-            $dbInstance->select('payload')
+            $dbInstance
+                ->select('payload')
                 ->from('table.securitykit_states')
                 ->where('state_key = ?', '2fa_pending:' . hash('sha256', $clean))
                 ->where('category = ?', '2fa_pending')
@@ -379,7 +385,7 @@ final class LoginGuard
 
         return [
             'uid' => (int) $data['uid'],
-            'remember' => ((int) ($data['remember'] ?? 0)) === 1,
+            'remember' => (int) ($data['remember'] ?? 0) === 1,
             'referer' => (string) ($data['referer'] ?? ''),
             'ip' => (string) ($data['ip'] ?? '')
         ];
@@ -396,7 +402,8 @@ final class LoginGuard
         }
         $dbInstance = $db ?? Db::get();
         $deleted = $dbInstance->query(
-            $dbInstance->delete('table.securitykit_states')
+            $dbInstance
+                ->delete('table.securitykit_states')
                 ->where('state_key = ?', '2fa_pending:' . hash('sha256', $clean))
                 ->where('category = ?', '2fa_pending')
         );

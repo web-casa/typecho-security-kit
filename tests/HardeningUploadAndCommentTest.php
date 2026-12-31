@@ -20,7 +20,9 @@ final class HardeningUploadAndCommentTest extends TypechoSqliteTestCase
     public function testXmlRpcPreFilterBlocksPingbackMulticallAndXxe(): void
     {
         $this->assertTrue(HardeningService::evaluateXmlRpc('disable_all', '')['blocked']);
-        $this->assertFalse(HardeningService::evaluateXmlRpc('allow', '<methodName>pingback.ping</methodName>')['blocked']);
+        $this->assertFalse(
+            HardeningService::evaluateXmlRpc('allow', '<methodName>pingback.ping</methodName>')['blocked']
+        );
 
         $pb = '<methodCall><methodName>pingback.ping</methodName></methodCall>';
         $this->assertTrue(HardeningService::evaluateXmlRpc('disable_pingback', $pb)['blocked']);
@@ -169,9 +171,13 @@ final class HardeningUploadAndCommentTest extends TypechoSqliteTestCase
         });
         $this->assertFalse($privateBlocked['ok']);
 
-        $metaBlocked = AlertNotifier::validateOutboundUrl('https://hook.example/alert', false, static function (): array {
-            return ['169.254.169.254'];
-        });
+        $metaBlocked = AlertNotifier::validateOutboundUrl(
+            'https://hook.example/alert',
+            false,
+            static function (): array {
+                return ['169.254.169.254'];
+            }
+        );
         $this->assertFalse($metaBlocked['ok']);
 
         $ok = AlertNotifier::validateOutboundUrl('https://hook.example/alert', false, static function (): array {
@@ -183,7 +189,12 @@ final class HardeningUploadAndCommentTest extends TypechoSqliteTestCase
         $feishu = AlertNotifier::formatWebhookPayload('feishu', 'Alert', 'Body');
         $this->assertSame('text', $feishu['msg_type']);
 
-        $mime = AlertNotifier::buildMimeMessage("a@example.com\r\nBcc: evil@example.com", 'b@example.com', 'Subj', "line1\n.dotline");
+        $mime = AlertNotifier::buildMimeMessage(
+            "a@example.com\r\nBcc: evil@example.com",
+            'b@example.com',
+            'Subj',
+            "line1\n.dotline"
+        );
         $this->assertStringNotContainsString("\r\nBcc:", $mime);
         $this->assertStringContainsString("\r\n..dotline", $mime);
     }

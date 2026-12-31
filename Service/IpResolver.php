@@ -76,7 +76,8 @@ final class IpResolver
         $rawRemote = isset($srv['REMOTE_ADDR']) && is_string($srv['REMOTE_ADDR']) ? $srv['REMOTE_ADDR'] : '127.0.0.1';
         $remote = self::normalizeIp($rawRemote) ?? '127.0.0.1';
 
-        $trustCf = ((string) ($config['trustCloudflare'] ?? '0') === '1') || (($config['trustCloudflare'] ?? false) === true);
+        $trustCf =
+            (string) ($config['trustCloudflare'] ?? '0') === '1' || ($config['trustCloudflare'] ?? false) === true;
         $rawProxies = $config['trustedProxies'] ?? [];
         if (is_string($rawProxies)) {
             $trustedCidrs = self::parseCidrs($rawProxies);
@@ -358,11 +359,19 @@ final class IpResolver
             return false;
         }
 
+        $botKey = 'spider:' . hash('sha256', $matchedBot . '|' . $normIp);
+        $ckHit = false;
+        $ckStatus = CacheKitBridge::get(CacheKitBridge::GROUP_BOT, $botKey, '', $ckHit);
+        if ($ckHit && is_string($ckStatus)) {
+            return $ckStatus === 'verified';
+        }
+
         try {
             $dbInstance = $db ?? Db::get();
-            $key = 'spider:' . hash('sha256', $matchedBot . '|' . $normIp);
+            $key = $botKey;
             $row = $dbInstance->fetchRow(
-                $dbInstance->select('payload', 'expires_at')
+                $dbInstance
+                    ->select('payload', 'expires_at')
                     ->from('table.securitykit_states')
                     ->where('state_key = ?', $key)
                     ->where('expires_at > ?', time())
@@ -371,7 +380,7 @@ final class IpResolver
             if (is_array($row) && isset($row['payload']) && is_string($row['payload'])) {
                 $data = json_decode($row['payload'], true);
 
-                return is_array($data) && (($data['status'] ?? '') === 'verified');
+                return is_array($data) && ($data['status'] ?? '') === 'verified';
             }
         } catch (\Throwable $e) {
             return false;
@@ -391,11 +400,18 @@ final class IpResolver
         if ($matchedBot === null || $normIp === null) {
             return true;
         }
+        $botKey = 'spider:' . hash('sha256', $matchedBot . '|' . $normIp);
+        $ckHit = false;
+        CacheKitBridge::get(CacheKitBridge::GROUP_BOT, $botKey, '', $ckHit);
+        if ($ckHit) {
+            return true;
+        }
         try {
             $dbInstance = $db ?? Db::get();
-            $key = 'spider:' . hash('sha256', $matchedBot . '|' . $normIp);
+            $key = $botKey;
             $row = $dbInstance->fetchRow(
-                $dbInstance->select('state_key')
+                $dbInstance
+                    ->select('state_key')
                     ->from('table.securitykit_states')
                     ->where('state_key = ?', $key)
                     ->where('expires_at > ?', time())
@@ -482,33 +498,39 @@ final class IpResolver
         }
 
         $ttl = $status === 'verified' ? 86400 * 7 : ($status === 'fake' ? 3600 : 600);
+        $botKey = 'spider:' . hash('sha256', $bot . '|' . $normIp);
+        CacheKitBridge::set(CacheKitBridge::GROUP_BOT, $botKey, $status, $ttl);
         try {
             $dbInstance = $db ?? Db::get();
-            $key = 'spider:' . hash('sha256', $bot . '|' . $normIp);
+            $key = $botKey;
             $now = time();
             $payload = Support::jsonEncode(['status' => $status, 'bot' => $bot, 'ip' => $normIp]);
             $exists = $dbInstance->fetchRow(
-                $dbInstance->select('state_key')->from('table.securitykit_states')->where('state_key = ?', $key)->limit(1)
+                $dbInstance
+                    ->select('state_key')
+                    ->from('table.securitykit_states')
+                    ->where('state_key = ?', $key)
+                    ->limit(1)
             );
             if (is_array($exists)) {
                 $dbInstance->query(
-                    $dbInstance->update('table.securitykit_states')
+                    $dbInstance
+                        ->update('table.securitykit_states')
                         ->rows(['payload' => $payload, 'expires_at' => $now + $ttl])
                         ->where('state_key = ?', $key)
                 );
             } else {
-                $dbInstance->query(
-                    $dbInstance->insert('table.securitykit_states')
-                        ->rows([
-                            'state_key' => $key,
-                            'category' => 'spider',
-                            'owner_uid' => 0,
-                            'step_counter' => 0,
-                            'payload' => $payload,
-                            'expires_at' => $now + $ttl,
-                            'created_at' => $now
-                        ])
-                );
+                $dbInstance->query($dbInstance
+                    ->insert('table.securitykit_states')
+                    ->rows([
+                        'state_key' => $key,
+                        'category' => 'spider',
+                        'owner_uid' => 0,
+                        'step_counter' => 0,
+                        'payload' => $payload,
+                        'expires_at' => $now + $ttl,
+                        'created_at' => $now
+                    ]));
             }
         } catch (\Throwable $e) {
             // Best-effort cache write.

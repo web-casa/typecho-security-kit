@@ -24,7 +24,7 @@ final class CommentGuard
      *
      * @param array<string, mixed> $comment
      * @param array<string, mixed> $config
-     * @param array<string, mixed> $postData
+     * @param array<array-key, mixed> $postData
      * @param callable|null $turnstilePoster Optional injectable poster for unit tests.
      * @return array{comment: array<string, mixed>, action: string, reason: string, riskScore: int}
      * @throws WidgetException
@@ -57,7 +57,8 @@ final class CommentGuard
 
         // 1. Challenge check (passive / ALTCHA-PoW / Turnstile).
         if ($mode === 'pow') {
-            $payload = isset($postData[ChallengeService::POW_FIELD]) && is_string($postData[ChallengeService::POW_FIELD])
+            $payload = isset($postData[ChallengeService::POW_FIELD])
+            && is_string($postData[ChallengeService::POW_FIELD])
                 ? $postData[ChallengeService::POW_FIELD]
                 : '';
             $powRes = ChallengeService::verifyPowPayload($payload, 'comment', $db, null, $options);
@@ -65,7 +66,8 @@ final class CommentGuard
                 throw new WidgetException($powRes['message'], 403);
             }
         } elseif ($mode === 'turnstile') {
-            $token = isset($postData[ChallengeService::TURNSTILE_FIELD]) && is_string($postData[ChallengeService::TURNSTILE_FIELD])
+            $token = isset($postData[ChallengeService::TURNSTILE_FIELD])
+            && is_string($postData[ChallengeService::TURNSTILE_FIELD])
                 ? $postData[ChallengeService::TURNSTILE_FIELD]
                 : '';
             $secret = (string) ($config['turnstileSecretKey'] ?? '');
@@ -104,7 +106,12 @@ final class CommentGuard
             $reasons[] = 'multiple_links';
         }
 
-        if (preg_match('/\[url\s*=|<a\s+href\s*=|\b(?:viagra|casino|crypto\s+airdrop|porn|博彩|代开发票|刷单|办证)\b/i', $text . ' ' . $author) === 1) {
+        if (
+            preg_match(
+                '/\[url\s*=|<a\s+href\s*=|\b(?:viagra|casino|crypto\s+airdrop|porn|博彩|代开发票|刷单|办证)\b/i',
+                $text . ' ' . $author
+            ) === 1
+        ) {
             $riskScore += 55;
             $reasons[] = 'spam_keywords';
         }
@@ -116,7 +123,7 @@ final class CommentGuard
 
         // High-confidence bot trap (honeypot + spam signal or very high score).
         $riskPolicy = (string) ($config['commentActionOnRisk'] ?? 'moderate');
-        if ($riskScore >= 100 || ($riskPolicy === 'reject' && $riskScore >= 60)) {
+        if ($riskScore >= 100 || $riskPolicy === 'reject' && $riskScore >= 60) {
             throw new WidgetException('评论未通过反垃圾安全检测，请精简链接或稍后重试。', 403);
         }
 

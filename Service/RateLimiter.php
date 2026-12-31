@@ -31,6 +31,55 @@ final class RateLimiter
         $ts = $now ?? time();
         $safeLimit = max(1, $limit);
         $safeWindow = max(1, $windowSeconds);
+
+        // Prefer CacheKit atomic sliding-window counters when active (zero local disk I/O).
+        if (CacheKitBridge::isAvailable()) {
+            $curWindowStart = $ts - ($ts % $safeWindow);
+            $prevWindowStart = $curWindowStart - $safeWindow;
+            $elapsed = $ts - $curWindowStart;
+            $weightPrev = ($safeWindow - $elapsed) / $safeWindow;
+            $baseKey = substr(hash('sha256', $scope . '|' . $identifier), 0, 24);
+            $curKey = $baseKey . ':' . $curWindowStart;
+            $prevKey = $baseKey . ':' . $prevWindowStart;
+            $ttl = ($safeWindow * 2) + 5;
+
+            $prevHit = false;
+            $prevRaw = CacheKitBridge::get(CacheKitBridge::GROUP_RL, $prevKey, 0, $prevHit);
+            $prevCount = $prevHit && is_numeric($prevRaw) ? (int) $prevRaw : 0;
+
+            if ($increment) {
+                $newCur = CacheKitBridge::increment(CacheKitBridge::GROUP_RL, $curKey, 1, $ttl);
+                if ($newCur !== null) {
+                    $estimated = (int) ceil($prevCount * $weightPrev) + $newCur;
+                    $allowed = $estimated <= $safeLimit;
+
+                    return [
+                        'allowed' => $allowed,
+                        'remaining' => max(0, $safeLimit - $estimated),
+                        'retryAfter' => $allowed ? 0 : max(1, $safeWindow - $elapsed),
+                        'count' => $estimated,
+                        'degraded' => false
+                    ];
+                }
+
+                // Backend degraded/bypassed: fall through to local sharded flock store.
+            } else {
+                $curHit = false;
+                $curRaw = CacheKitBridge::get(CacheKitBridge::GROUP_RL, $curKey, 0, $curHit);
+                $curCount = $curHit && is_numeric($curRaw) ? (int) $curRaw : 0;
+                $estimated = (int) ceil($prevCount * $weightPrev) + $curCount;
+                $allowed = $estimated <= $safeLimit;
+
+                return [
+                    'allowed' => $allowed,
+                    'remaining' => max(0, $safeLimit - $estimated),
+                    'retryAfter' => $allowed ? 0 : max(1, $safeWindow - $elapsed),
+                    'count' => $estimated,
+                    'degraded' => false
+                ];
+            }
+        }
+
         $dir = Support::privateDir('rl');
         if ($dir === '') {
             return ['allowed' => true, 'remaining' => $safeLimit, 'retryAfter' => 0, 'count' => 0, 'degraded' => true];
@@ -38,7 +87,7 @@ final class RateLimiter
 
         $keyHash = hash('sha256', $scope . '|' . $identifier);
         $shardIdx = hexdec(substr($keyHash, 0, 2)) % self::SHARD_COUNT;
-        $shardFile = $dir . DIRECTORY_SEPARATOR . sprintf('s%02d.json', $shardIdx);
+        $shardFile = sprintf('%s%ss%02d.json', $dir, DIRECTORY_SEPARATOR, $shardIdx);
 
         if (is_link($shardFile)) {
             return ['allowed' => true, 'remaining' => $safeLimit, 'retryAfter' => 0, 'count' => 0, 'degraded' => true];
@@ -51,7 +100,13 @@ final class RateLimiter
 
         try {
             if (!@flock($fp, LOCK_EX)) {
-                return ['allowed' => true, 'remaining' => $safeLimit, 'retryAfter' => 0, 'count' => 0, 'degraded' => true];
+                return [
+                    'allowed' => true,
+                    'remaining' => $safeLimit,
+                    'retryAfter' => 0,
+                    'count' => 0,
+                    'degraded' => true
+                ];
             }
             @chmod($shardFile, 0600);
             rewind($fp);
@@ -72,7 +127,7 @@ final class RateLimiter
                 }
                 $entryWin = (int) $entry[3];
                 $entryStart = (int) $entry[0];
-                if ($ts - $entryStart < ($entryWin * 2)) {
+                if (($ts - $entryStart) < ($entryWin * 2)) {
                     $pruned[$k] = [$entryStart, (int) $entry[1], (int) $entry[2], $entryWin];
                 }
             }
@@ -110,7 +165,7 @@ final class RateLimiter
                 $buckets[$shortKey] = [$curWindowStart, $curCount, $prevCount, $safeWindow];
                 if (count($buckets) > self::MAX_KEYS_PER_SHARD) {
                     uasort($buckets, static function (array $a, array $b): int {
-                        return ((int) $a[0]) <=> ((int) $b[0]);
+                        return (int) $a[0] <=> (int) $b[0];
                     });
                     $buckets = array_slice($buckets, -self::MAX_KEYS_PER_SHARD, null, true);
                 }

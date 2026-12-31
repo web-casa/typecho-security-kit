@@ -5,18 +5,18 @@
 ![PHP](https://img.shields.io/badge/PHP-7.4%20~%208.6-777bb4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-融合 Wordfence 与 All-In-One Security (AIOS) 工程质感的 **Typecho 免费开源安全套件**，**运行时零第三方依赖**，坚持「体验优先」原则：正常请求零数据库写入、普通访客零打扰、已授权编辑写技术文章零误杀。
+融合 Wordfence 与 All-In-One Security (AIOS) 工程质感的 **Typecho 免费开源安全套件**，**运行时零第三方依赖**，坚持「体验优先」原则：默认策略尽量降低正常访客打扰，并基于真实角色 + CSRF 豁免已授权编辑正文；接入 `CacheKit` 时常规请求可避免查询黑白名单表。
 
 [官网主页](https://web.casa/typecho) · [下载安装包 `SecurityKit.zip`](https://github.com/web-casa/typecho-security-kit/releases/latest) · [反馈问题](https://github.com/web-casa/typecho-security-kit/issues)
 
 ## 核心特性
 
-- **双模式设置与安全中心控制台**：内置「简单模式（8 项常用开关）/ 高级模式（5 大专家模块）」无损切换；「控制台 → 安全中心」提供 **0–100 配置健康评分环**、**近 7 天内联纯 SVG 趋势图**、封禁/白名单管理、误报一键加白与审计流。
-- **双管道轻量 WAF + 可选 `.user.ini` 前置加速**：默认零改动覆盖前台 `/action/*` 与后台 `/admin/*`；支持 `observe / balanced / strict` 模式及基于真实角色 + CSRF 的编辑字段豁免；高级模式可选一键启用 `.user.ini` (`auto_prepend_file`) 并支持两阶段安全停用。
-- **三级可插拔人机验证（含开源 ALTCHA v1 / PoW）**：默认无感被动（时间戳签名 + 蜜罐 + 可疑转待审）；一键切换 **免 Key 纯本地 SHA-256 PoW**（Web Worker 后台异步计算 + 纯 JS 回退 + 数据库原子防重放）；同时预留 **Cloudflare Turnstile**（严格三态校验，仅网络故障按策略保护）。
-- **前置零泄漏 TOTP 2FA & 无损隐身门禁**：RFC 6238 TOTP + AES-256-GCM 独立密钥加密 + **纯 PHP 本地内联 SVG 二维码**（密钥零外发）+ 8 个原子核销恢复码 + HTTPS 专属 30 天信任设备；无损隐身门禁与前置阶梯限流可有效阻断绕过登录页爆破耗尽 PHP-FPM `sleep(3)`。
-- **攻击面收敛与只读完整性体检**：前置拦截 XML-RPC / Pingback / multicall（防止晚期 SSRF）、非接管式上传安全预检、双端禁用主题源码在线编辑、谦让式安全响应头、核心文件 SHA-256 基线对比及 **Nginx / Apache / Caddy / LiteHTTPD** 4 种硬化规则一键参考。
-- **异步冷却聚合告警**：SSRF 防护 Webhook（飞书 / 企业微信 / 钉钉 / Telegram / Bark / 通用 JSON，绑定解析 IP 防 DNS 重绑定）+ 纯原生 PHP TLS SMTP（`465 SSL` / `587 STARTTLS`，失败绝不降级明文）与 `mail()` 可选回退。
+- **双模式设置与安全中心控制台**：内置「简单模式（8 项常用开关）/ 高级模式（5 大专家模块）」无损切换；「控制台 → 安全中心」提供 **0–100 配置健康评分环**、**近 7 天内联纯 SVG 趋势图**、**独立「运行诊断」标签页**（实际运行健康度、一键自愈修复、脱敏报告导出、配置 JSON 导入/导出/回滚）、封禁/白名单筛选分页与 CSV/JSON 导出。
+- **双管道轻量 WAF + 可选 `.user.ini` 前置加速**：默认零改动覆盖前台 `/action/*` 与后台 `/admin/*`；支持 `observe / balanced / strict` 模式及基于真实角色 + CSRF 的编辑字段豁免；高级模式可选一键启用 `.user.ini` (`auto_prepend_file`) 并支持 **24 小时无感续期持久化快照**（`usr/securitykit-<24hex>/prepend-snapshot.php`，30 天有效期，可自定义目录）。
+- **三级可插拔人机验证（含开源 ALTCHA v1 / PoW）**：默认无感被动（时间戳签名 8 天窗口兼容 `SpeedKit` + 蜜罐 + 可疑转待审）；注入脚本统一标记 `data-no-delay="1"` 防 JS 延迟干扰；一键切换 **免 Key 纯本地 SHA-256 PoW** 或 **Cloudflare Turnstile**。
+- **持久化独立主密钥 v2 与前置零泄漏 TOTP 2FA**：独立于 `config.inc.php` 的持久化 `v2` 主密钥环（支持平滑解密迁移旧版密文，**修改 `config.inc.php` 或添加注释不再导致 2FA / 恢复码失效**）；RFC 6238 TOTP + AES-256-GCM + **纯 PHP 本地内联 SVG 二维码** + 8 个原子核销恢复码 + 单台信任设备管理与撤销 + 一次性物理文件 2FA 重置。
+- **攻击面收敛与只读完整性体检**：前置拦截 XML-RPC / Pingback / multicall、非接管式上传安全预检、双端禁用主题源码在线编辑、谦让式安全响应头、**官方 Typecho 核心版本 SHA-256 清单核对** + 本地基线对比（含上传目录截断/不可读目录与「部分完成」状态标记）、自动历史数据保留清理及 **Nginx / Apache / Caddy / LiteHTTPD** 4 种硬化规则参考。
+- **异步冷却聚合告警与生态协同**：SSRF 防护 Webhook + 纯原生 PHP TLS SMTP 与 `mail()` 可选回退，记录最近 20 条脱敏投递历史；无耦合自动协同 **`CacheKit`**（共享限流 / 编译 IP 列表 / 锁 / 爬虫验证缓存，缺省自动回退本地分片文件）与 **`SpeedKit`**（评论验证配置变更联动清缓存）。
 
 ## 产品截图
 
@@ -62,15 +62,22 @@
 2. 登录 Typecho 后台 **控制台 → 插件**，启用 **Typecho安全卫士**。
 3. 前往 **控制台 → 安全中心** 查看健康评分，或在插件「设置」页按需调整模式与告警参数。
 
-## 紧急逃生舱（防自锁）
+## 紧急逃生舱与 2FA 恢复（防自锁）
 
-若因反向代理配置失误或忘记隐身门禁密钥导致无法登录后台，只需在站点根目录 `config.inc.php` 中临时添加一行即可立即旁路全部拦截：
+1. **统一紧急旁路（普通模式 & `.user.ini` 前置模式均生效）**：在站点根目录 `config.inc.php` 中临时添加：
 
 ```php
 define('__SECURITYKIT_BYPASS__', true);
 ```
 
-登录修复配置后移除该行即可恢复防护。
+   前置模式会通过 `token_get_all()` 提前识别该活跃常量（仅注释无效）；也可通过 SSH/SFTP 在站点根目录创建 `.securitykit-bypass`（可选写入 Unix 过期时间戳），登录修复后请立即移除（控制台顶部会持续显示红色旁路告警）。
+2. **一次性物理文件 2FA 重置**：如手机与恢复码全部丢失，在站点根目录创建内容为管理员用户名（或 `ALL`）的 `.securitykit-reset-2fa` 文件（15 分钟内有效，首次访问即自动销毁并解绑 TOTP，不丢失其他站点数据）。
+
+## 生态协同（可选，零硬依赖）
+
+- **`CacheKit`（对象缓存）**：启用后 `SecurityKit` 自动将限流计数器、编译后 IP 黑白名单、前置续期锁及搜索引擎反查缓存托管至 `CacheKit`（`securitykit_rl` / `securitykit_iplist` / `securitykit_lock` / `securitykit_bot`），故障或停用时无缝回退本地 64 分片文件。
+- **`SpeedKit`（全页加速）**：注入的验证脚本均携带 `data-no-delay="1"`，`sk_ts` 被动时间戳窗口兼容 8 天全页缓存，切换评论人机验证或总开关时自动触发 `SpeedKit::purgeAll()`。
+- **已知限制**：插件为开源防护工具，不替代定期离线备份、系统/PHP 安全更新与 Web 服务器硬化规则；多节点集群部署建议配合 `CacheKit`（Redis/Valkey）与显式 `__SECURITYKIT_SECRET_KEY__` 常量。
 
 ## 本地开发与验证
 
