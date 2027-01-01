@@ -26,6 +26,7 @@ final class ConfigManager
         'xmlrpcMode',
         'uploadGuard',
         'commentGuardMode',
+        'searchGuardMode',
         'securityHeaders',
         'logRetentionDays'
     ];
@@ -74,6 +75,15 @@ final class ConfigManager
             'commentPowMaxNumber' => '25000',
             'commentPowUi' => 'auto',
             'commentActionOnRisk' => 'moderate',
+            'searchGuardMode' => 'adaptive',
+            'searchAdaptiveFreeLimit' => '3',
+            'searchAdaptiveGlobalLimit' => '20',
+            'searchPassTtlMinutes' => '30',
+            'searchRateLimit' => '15',
+            'searchRateWindow' => '60',
+            'searchMaxKeywordChars' => '64',
+            'searchMaxTerms' => '8',
+            'searchPowMaxNumber' => '25000',
             'turnstileSiteKey' => '',
             'turnstileSecretKey' => '',
             'turnstileFailSafe' => '1',
@@ -182,6 +192,11 @@ final class ConfigManager
             ['off', 'passive', 'pow', 'turnstile'],
             'passive'
         );
+        $out['searchGuardMode'] = self::enumVal(
+            (string) $out['searchGuardMode'],
+            ['adaptive', 'pow', 'turnstile', 'off'],
+            'adaptive'
+        );
         $out['loginPowUi'] = self::enumVal((string) $out['loginPowUi'], ['auto', 'checkbox'], 'auto');
         $out['commentPowUi'] = self::enumVal((string) $out['commentPowUi'], ['auto', 'checkbox'], 'auto');
         $out['commentActionOnRisk'] = self::enumVal(
@@ -238,6 +253,19 @@ final class ConfigManager
             500000,
             25000
         );
+        $out['searchAdaptiveFreeLimit'] = (string) self::clampInt((string) $out['searchAdaptiveFreeLimit'], 1, 60, 3);
+        $out['searchAdaptiveGlobalLimit'] = (string) self::clampInt(
+            (string) $out['searchAdaptiveGlobalLimit'],
+            3,
+            500,
+            20
+        );
+        $out['searchPassTtlMinutes'] = (string) self::clampInt((string) $out['searchPassTtlMinutes'], 5, 1440, 30);
+        $out['searchRateLimit'] = (string) self::clampInt((string) $out['searchRateLimit'], 2, 300, 15);
+        $out['searchRateWindow'] = (string) self::clampInt((string) $out['searchRateWindow'], 10, 3600, 60);
+        $out['searchMaxKeywordChars'] = (string) self::clampInt((string) $out['searchMaxKeywordChars'], 8, 200, 64);
+        $out['searchMaxTerms'] = (string) self::clampInt((string) $out['searchMaxTerms'], 2, 20, 8);
+        $out['searchPowMaxNumber'] = (string) self::clampInt((string) $out['searchPowMaxNumber'], 5000, 500000, 25000);
         $out['logRetentionDays'] = (string) self::clampInt((string) $out['logRetentionDays'], 1, 365, 30);
         $out['maxEvents'] = (string) self::clampInt((string) $out['maxEvents'], 100, 50000, 5000);
         $out['alertCooldownMinutes'] = (string) self::clampInt((string) $out['alertCooldownMinutes'], 1, 1440, 30);
@@ -271,7 +299,8 @@ final class ConfigManager
 
         $loginChal = (string) ($settings['loginChallengeMode'] ?? 'passive');
         $commentChal = (string) ($settings['commentGuardMode'] ?? 'passive');
-        if ($loginChal === 'turnstile' || $commentChal === 'turnstile') {
+        $searchGuard = (string) ($settings['searchGuardMode'] ?? 'adaptive');
+        if ($loginChal === 'turnstile' || $commentChal === 'turnstile' || $searchGuard === 'turnstile') {
             if (
                 (string) ($settings['turnstileSiteKey'] ?? '') === ''
                 || (string) ($settings['turnstileSecretKey'] ?? '') === ''
@@ -317,9 +346,28 @@ final class ConfigManager
             } elseif (is_link($customDir)) {
                 $errors[] = '自定义私有目录不能是符号链接。';
             } else {
-                $normCustom = rtrim($customDir, '/\\');
-                $siteRoot = rtrim(Support::siteRootDir(), '/\\');
+                $normCustom = rtrim(str_replace('\\', '/', $customDir), '/');
+                $siteRoot = rtrim(str_replace('\\', '/', Support::siteRootDir()), '/');
+                $sysTmp = rtrim(str_replace('\\', '/', sys_get_temp_dir()), '/');
                 $forbidden = [
+                    '',
+                    $sysTmp,
+                    '/tmp',
+                    '/var',
+                    '/var/tmp',
+                    '/etc',
+                    '/usr',
+                    '/bin',
+                    '/sbin',
+                    '/lib',
+                    '/lib64',
+                    '/home',
+                    '/root',
+                    '/dev',
+                    '/dev/shm',
+                    '/run',
+                    '/opt',
+                    '/srv',
                     $siteRoot,
                     $siteRoot . '/usr',
                     $siteRoot . '/usr/uploads',
@@ -329,7 +377,7 @@ final class ConfigManager
                     $siteRoot . '/admin'
                 ];
                 if (in_array($normCustom, $forbidden, true)) {
-                    $errors[] = '自定义私有目录不能指向站点根目录或核心业务目录。';
+                    $errors[] = '自定义私有目录不能指向系统共享目录、站点根目录或核心业务目录。';
                 }
             }
         }

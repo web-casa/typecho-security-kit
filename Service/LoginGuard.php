@@ -44,7 +44,7 @@ final class LoginGuard
         }
         $secret = (string) ($config['hideAdminSecret'] ?? '');
         if ($secret === '') {
-            return true;
+            return false;
         }
         $bag = $cookies ?? $_COOKIE;
         $raw = isset($bag[Support::COOKIE_GATE]) && is_string($bag[Support::COOKIE_GATE])
@@ -137,6 +137,11 @@ final class LoginGuard
         }
 
         return ['locked' => false, 'retryAfter' => 0, 'reason' => ''];
+    }
+
+    public static function hasRecordedFailureThisRequest(): bool
+    {
+        return self::$failRecordedThisRequest;
     }
 
     /**

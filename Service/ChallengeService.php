@@ -131,7 +131,7 @@ final class ChallengeService
         ?Options $options = null,
         ?int $fixedSecretNumber = null
     ): array {
-        $safeScope = $scope === 'login' ? 'login' : 'comment';
+        $safeScope = in_array($scope, ['login', 'comment', 'search'], true) ? $scope : 'comment';
         $safeMax = max(1000, min(500000, $maxNumber));
         $expires = ($now ?? time()) + max(60, min(900, $ttlSeconds));
         $nonce = Support::randomHex(16);
@@ -165,7 +165,7 @@ final class ChallengeService
         ?int $now = null,
         ?Options $options = null
     ): array {
-        $safeScope = $expectedScope === 'login' ? 'login' : 'comment';
+        $safeScope = in_array($expectedScope, ['login', 'comment', 'search'], true) ? $expectedScope : 'comment';
         $cleanB64 = Support::trim($payloadB64);
         if ($cleanB64 === '') {
             return ['ok' => false, 'code' => 'missing', 'message' => '缺少人机验证凭据，请等待本地校验完成后重试。'];
@@ -350,7 +350,7 @@ final class ChallengeService
         string $challengeEndpointUrl,
         ?Options $options = null
     ): string {
-        $safeScope = $scope === 'login' ? 'login' : 'comment';
+        $safeScope = in_array($scope, ['login', 'comment', 'search'], true) ? $scope : 'comment';
         $modeKey = $safeScope === 'login' ? 'loginChallengeMode' : 'commentGuardMode';
         $mode = (string) ($config[$modeKey] ?? 'passive');
         if ($mode === 'off') {
@@ -420,13 +420,15 @@ final class ChallengeService
     /**
      * Compact, zero-CDN inline client script for ALTCHA v1 local SHA-256 PoW.
      * Prefers Web Worker + WebCrypto subtle.digest; falls back to compact pure-JS SHA-256 on plain HTTP.
+     * Exposes idempotent window.__skBindPow(root) for PJAX re-mounts and supports data-sk-pow-autostart="1".
      */
-    private static function powInlineScript(): string
+    public static function powInlineScript(): string
     {
         return <<<'HTML'
             <script data-no-delay="1">
             (function(){
-              if (window.__skPowInit) return; window.__skPowInit = true;
+              if (window.__skBindPow) return;
+              function submitForm(f){HTMLFormElement.prototype.submit.call(f);}
               function rrot(n,x){return (x>>>n)|(x<<(32-n));}
               function sha256Hex(str){
                 var bytes=[]; for(var i=0;i<str.length;i++){var c=str.charCodeAt(i); if(c<128)bytes.push(c); else if(c<2048)bytes.push((c>>6)|192,(c&63)|128); else bytes.push((c>>12)|224,((c>>6)&63)|128,(c&63)|128);}
@@ -446,9 +448,10 @@ final class ChallengeService
                 return H.map(function(v){return ('00000000'+v.toString(16)).slice(-8);}).join('');
               }
               async function solve(box){
-                var url=box.getAttribute('data-sk-pow-url'), input=box.querySelector('input[name="altcha"]'), st=box.querySelector('.sk-pow-status'), cb=box.querySelector('.sk-pow-cb');
+                var url=box.getAttribute('data-sk-pow-url'), input=box.querySelector('input[name="altcha"]'), st=box.querySelector('.sk-pow-status'), cb=box.querySelector('.sk-pow-cb'), btn=box.closest('form')?box.closest('form').querySelector('button[type="submit"],input[type="submit"]'):null;
                 if(!url||!input||box.getAttribute('data-sk-busy')==='1') return false;
-                box.setAttribute('data-sk-busy','1'); st.textContent='正在进行本地安全校验…';
+                if(box.getAttribute('data-sk-done')==='1') return true;
+                box.setAttribute('data-sk-busy','1'); if(st) st.textContent='正在进行本地安全校验…';
                 try{
                   var r=await fetch(url,{credentials:'same-origin',cache:'no-store'});
                   if(!r.ok) throw new Error('HTTP '+r.status);
@@ -461,24 +464,44 @@ final class ChallengeService
                   if(found<0){for(var n=0;n<=ch.maxnumber;n++){if(sha256Hex(ch.salt+n)===ch.challenge){found=n;break;}}}
                   if(found<0) throw new Error('solve failed');
                   input.value=btoa(JSON.stringify({algorithm:ch.algorithm,challenge:ch.challenge,number:found,salt:ch.salt,signature:ch.signature}));
-                  box.setAttribute('data-sk-done','1'); st.textContent='本地安全校验已通过'; if(cb){cb.checked=true;cb.disabled=true;}
+                  box.setAttribute('data-sk-done','1'); box.classList.add('is-done');
+                  if(st) st.textContent='安全校验已通过，正在继续…';
+                  if(cb){cb.checked=true;cb.disabled=true;}
+                  if(btn&&btn.disabled) btn.disabled=false;
                   return true;
-                }catch(err){st.textContent='安全校验失败，请重试';if(cb)cb.checked=false;return false;}
+                }catch(err){box.classList.add('is-error');if(st) st.textContent='安全校验失败，请点击重试';if(cb)cb.checked=false;return false;}
                 finally{box.setAttribute('data-sk-busy','0');}
               }
-              document.addEventListener('DOMContentLoaded',function(){
-                document.querySelectorAll('.sk-pow-box').forEach(function(box){
-                  var ui=box.getAttribute('data-sk-pow-ui'), cb=box.querySelector('.sk-pow-cb'), form=box.closest('form');
+              window.__skBindPow = function(root){
+                var scope = (root && root.querySelectorAll) ? root : document;
+                scope.querySelectorAll('.sk-pow-box').forEach(function(box){
+                  if(box.getAttribute('data-sk-bound')==='1') return;
+                  box.setAttribute('data-sk-bound','1');
+                  var ui=box.getAttribute('data-sk-pow-ui'), autoStart=box.getAttribute('data-sk-pow-autostart')==='1', cb=box.querySelector('.sk-pow-cb'), form=box.closest('form');
                   if(cb){cb.addEventListener('change',function(){if(cb.checked)solve(box);});}
                   if(ui==='auto'&&form){
                     var started=false;
                     form.addEventListener('focusin',function(){if(!started){started=true;solve(box);}});
                     form.addEventListener('submit',function(ev){
-                      if(box.getAttribute('data-sk-done')!=='1'){ev.preventDefault();solve(box).then(function(ok){if(ok)form.submit();});}
+                      if(box.getAttribute('data-sk-done')!=='1'){ev.preventDefault();solve(box).then(function(ok){if(ok)submitForm(form);});}
+                    });
+                  }
+                  if(autoStart&&form){
+                    solve(box).then(function(ok){
+                      if(ok && box.getAttribute('data-sk-autosubmitted')!=='1'){
+                        box.setAttribute('data-sk-autosubmitted','1');
+                        setTimeout(function(){submitForm(form);},120);
+                      }
                     });
                   }
                 });
-              });
+              };
+              window.__skPowInit = true;
+              if(document.readyState==='loading'){
+                document.addEventListener('DOMContentLoaded',function(){window.__skBindPow(document);});
+              }else{
+                window.__skBindPow(document);
+              }
             })();
             </script>
             HTML;

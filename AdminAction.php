@@ -895,8 +895,22 @@ final class AdminAction extends Base implements ActionInterface
         Notice::alloc()->set($msg, $ok ? 'success' : 'error');
         $this->response->redirect(Common::url(
             'options-plugin.php?config=' . Support::PLUGIN_NAME,
-            (string) $this->options->adminUrl
+            $this->trustedAdminUrl()
         ));
+    }
+
+    private function trustedAdminUrl(): string
+    {
+        $trustedSite = Support::trustedSiteUrl($this->options, $this->db);
+        if ($trustedSite === '') {
+            return (string) $this->options->adminUrl;
+        }
+        $adminDir =
+            '/'
+            . trim(defined('__TYPECHO_ADMIN_DIR__') ? (string) constant('__TYPECHO_ADMIN_DIR__') : '/admin/', '/')
+            . '/';
+
+        return $trustedSite . $adminDir;
     }
 
     private function redirectPanel(string $tab, string $msg, string $type): void
@@ -904,7 +918,7 @@ final class AdminAction extends Base implements ActionInterface
         Notice::alloc()->set($msg, $type);
         $url = Common::url(
             'extending.php?panel=' . rawurlencode(Plugin::PANEL_PATH) . '&tab=' . rawurlencode($tab),
-            (string) $this->options->adminUrl
+            $this->trustedAdminUrl()
         );
         $this->response->redirect($url);
     }

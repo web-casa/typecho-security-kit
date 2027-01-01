@@ -107,6 +107,11 @@ abstract class TypechoSqliteTestCase extends TestCase
         parent::tearDown();
     }
 
+    protected function getDbFilePath(): string
+    {
+        return $this->dbFile;
+    }
+
     /**
      * @param array<string, string> $overrides
      */

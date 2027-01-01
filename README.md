@@ -11,10 +11,11 @@
 
 ## 核心特性
 
-- **双模式设置与安全中心控制台**：内置「简单模式（8 项常用开关）/ 高级模式（5 大专家模块）」无损切换；「控制台 → 安全中心」提供 **0–100 配置健康评分环**、**近 7 天内联纯 SVG 趋势图**、**独立「运行诊断」标签页**（实际运行健康度、一键自愈修复、脱敏报告导出、配置 JSON 导入/导出/回滚）、封禁/白名单筛选分页与 CSV/JSON 导出。
-- **双管道轻量 WAF + 可选 `.user.ini` 前置加速**：默认零改动覆盖前台 `/action/*` 与后台 `/admin/*`；支持 `observe / balanced / strict` 模式及基于真实角色 + CSRF 的编辑字段豁免；高级模式可选一键启用 `.user.ini` (`auto_prepend_file`) 并支持 **24 小时无感续期持久化快照**（`usr/securitykit-<24hex>/prepend-snapshot.php`，30 天有效期，可自定义目录）。
-- **三级可插拔人机验证（含开源 ALTCHA v1 / PoW）**：默认无感被动（时间戳签名 8 天窗口兼容 `SpeedKit` + 蜜罐 + 可疑转待审）；注入脚本统一标记 `data-no-delay="1"` 防 JS 延迟干扰；一键切换 **免 Key 纯本地 SHA-256 PoW** 或 **Cloudflare Turnstile**。
-- **持久化独立主密钥 v2 与前置零泄漏 TOTP 2FA**：独立于 `config.inc.php` 的持久化 `v2` 主密钥环（支持平滑解密迁移旧版密文，**修改 `config.inc.php` 或添加注释不再导致 2FA / 恢复码失效**）；RFC 6238 TOTP + AES-256-GCM + **纯 PHP 本地内联 SVG 二维码** + 8 个原子核销恢复码 + 单台信任设备管理与撤销 + 一次性物理文件 2FA 重置。
+- **双模式设置与安全中心控制台**：内置「简单模式（9 项常用开关）/ 高级模式（6 大专家模块）」无损切换；「控制台 → 安全中心」提供 **0–100 配置健康评分环**、**近 7 天内联纯 SVG 趋势图**、**独立「运行诊断」标签页**（实际运行健康度、一键自愈修复、脱敏报告导出、配置 JSON 导入/导出/回滚）、封禁/白名单筛选分页与 CSV/JSON 导出，桌面与移动端（`390×844`）零横向溢出。
+- **双管道轻量 WAF + 可选 `.user.ini` 前置加速**：默认零改动覆盖前台 `index.php` 路由入口（含 `/action/*` 与 `/feed/search/*`），后台 `/admin/*` 覆盖 IP 封禁、隐身门禁、禁用主题源码编辑与非接管式上传安全预检；支持 `observe / balanced / strict` 模式、滑动重叠窗口防填充绕过、敏感字段审计脱敏、基于真实角色 + CSRF 的编辑字段豁免以及 **搜索触发 WAF 免 `autoBan` 连坐封禁**；高级模式可选一键启用 `.user.ini` (`auto_prepend_file`) 并支持 **24 小时无感续期持久化快照**（`usr/securitykit-<24hex>/prepend-snapshot.php`，30 天有效期，可自定义目录）。
+- **全站搜索前置防刷与类 Turnstile 校验 (`SearchGuard`)**：在 `Widget\Archive` 执行 `LIKE '%...%'` 全表扫描前拦截 `?s=` / `POST s=`、`/search/...` 与 `/feed/search/...`；默认 `adaptive` 模式允许单 IP 3 次/60s 与全站 20 次/60s 免费搜索后弹出自动解算的本地 SHA-256 PoW 卡片，亦支持 `pow`、`turnstile`（带服务端 HMAC 容灾回退）与 `off`；通过后签发 IP+UA 绑定的 `HttpOnly` 通行证 Cookie（`__sk_sp`，默认 30 分钟），并限制搜索频率与关键词长度/分词/`%` 通配符炸弹。
+- **三级可插拔人机验证与 PJAX 无刷新兼容**：默认无感被动（时间戳签名 8 天窗口兼容 `SpeedKit` + 蜜罐 + 可疑转待审）；前台所有 `Archive` 页面输出带 `data-no-delay="1"` 的幂等自动挂载器，兼容 PJAX / Swup / Astro / `popstate` 无刷新切页重挂载评论验证；一键切换 **免 Key 纯本地 SHA-256 PoW** 或 **Cloudflare Turnstile**。
+- **持久化独立主密钥 v2 与前置零泄漏 TOTP 2FA**：独立于 `config.inc.php` 的持久化 `v2` 主密钥环（支持平滑解密迁移旧版密文，**修改 `config.inc.php` 或添加注释不再导致 2FA / 恢复码失效**）；RFC 6238 TOTP + AES-256-GCM + **纯 PHP 本地内联 SVG 二维码** + 8 个原子核销恢复码 + 30 天信任设备管理与撤销 + 待验证令牌 IP 绑定与账号级频控 + 紧急旁路/暂停防自锁 + 一次性物理文件 2FA 重置。
 - **攻击面收敛与只读完整性体检**：前置拦截 XML-RPC / Pingback / multicall、非接管式上传安全预检、双端禁用主题源码在线编辑、谦让式安全响应头、**官方 Typecho 核心版本 SHA-256 清单核对** + 本地基线对比（含上传目录截断/不可读目录与「部分完成」状态标记）、自动历史数据保留清理及 **Nginx / Apache / Caddy / LiteHTTPD** 4 种硬化规则参考。
 - **异步冷却聚合告警与生态协同**：SSRF 防护 Webhook + 纯原生 PHP TLS SMTP 与 `mail()` 可选回退，记录最近 20 条脱敏投递历史；无耦合自动协同 **`CacheKit`**（共享限流 / 编译 IP 列表 / 锁 / 爬虫验证缓存，缺省自动回退本地分片文件）与 **`SpeedKit`**（评论验证配置变更联动清缓存）。
 

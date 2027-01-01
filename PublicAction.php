@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace TypechoPlugin\SecurityKit;
 
+use Typecho\Common;
 use TypechoPlugin\SecurityKit\Service\AlertNotifier;
 use TypechoPlugin\SecurityKit\Service\AuditLogger;
 use TypechoPlugin\SecurityKit\Service\ChallengeService;
@@ -11,6 +12,7 @@ use TypechoPlugin\SecurityKit\Service\ConfigManager;
 use TypechoPlugin\SecurityKit\Service\IpResolver;
 use TypechoPlugin\SecurityKit\Service\LoginGuard;
 use TypechoPlugin\SecurityKit\Service\RateLimiter;
+use TypechoPlugin\SecurityKit\Service\SearchGuard;
 use TypechoPlugin\SecurityKit\Service\Support;
 use TypechoPlugin\SecurityKit\Service\TotpService;
 use Widget\ActionInterface;
@@ -41,6 +43,9 @@ final class PublicAction extends Base implements ActionInterface
         switch ($op) {
             case 'challenge':
                 $this->handleChallenge();
+                break;
+            case 'search_verify':
+                $this->handleSearchVerify();
                 break;
             case '2fa':
                 $this->handleTwoFactor();
@@ -76,9 +81,20 @@ final class PublicAction extends Base implements ActionInterface
         }
 
         $rawScope = $this->request->get('scope');
-        $scope = $rawScope === 'login' ? 'login' : 'comment';
-        $maxKey = $scope === 'login' ? 'loginPowMaxNumber' : 'commentPowMaxNumber';
-        $maxNumber = (int) ($cfg[$maxKey] ?? ($scope === 'login' ? 35000 : 25000));
+        if ($rawScope === 'login') {
+            $scope = 'login';
+            $maxKey = 'loginPowMaxNumber';
+            $defaultMax = 35000;
+        } elseif ($rawScope === 'search') {
+            $scope = 'search';
+            $maxKey = 'searchPowMaxNumber';
+            $defaultMax = 25000;
+        } else {
+            $scope = 'comment';
+            $maxKey = 'commentPowMaxNumber';
+            $defaultMax = 25000;
+        }
+        $maxNumber = (int) ($cfg[$maxKey] ?? $defaultMax);
 
         // Adaptive difficulty bump for IPs that already hit recent failures on login.
         if ($scope === 'login') {
@@ -115,6 +131,14 @@ final class PublicAction extends Base implements ActionInterface
         );
         $cookiePath = Support::cookiePath($this->options, $this->db);
         $isHttps = Support::isHttps(null, $cfg);
+        $trustedSite = Support::trustedSiteUrl($this->options, $this->db);
+        $siteBase = $trustedSite !== '' ? $trustedSite : (string) $this->options->siteUrl;
+        $adminDir =
+            '/'
+            . trim(defined('__TYPECHO_ADMIN_DIR__') ? (string) constant('__TYPECHO_ADMIN_DIR__') : '/admin/', '/')
+            . '/';
+        $trustedAdmin = $trustedSite !== '' ? $trustedSite . $adminDir : (string) $this->options->adminUrl;
+        $loginUrl = Common::url('login.php', $trustedAdmin);
 
         $pendingToken = isset($_COOKIE[Support::COOKIE_PENDING_2FA]) && is_string($_COOKIE[Support::COOKIE_PENDING_2FA])
             ? $_COOKIE[Support::COOKIE_PENDING_2FA]
@@ -122,7 +146,6 @@ final class PublicAction extends Base implements ActionInterface
         $pending = $pendingToken !== '' ? LoginGuard::getPending2fa($pendingToken, $this->db) : null;
         if (!is_array($pending)) {
             Support::deleteCookie(Support::COOKIE_PENDING_2FA, $cookiePath, $isHttps);
-            $loginUrl = (string) $this->options->loginUrl;
             Support::emitStatusAndExit(
                 403,
                 self::render2faPage(
@@ -139,29 +162,65 @@ final class PublicAction extends Base implements ActionInterface
             return;
         }
 
-        if ($method !== 'POST') {
-            $csrf = hash_hmac('sha256', '2fa_csrf|' . $pendingToken, Support::deriveKey('2fa_form', $this->options));
-            Support::emitStatusAndExit(
-                200,
-                self::render2faPage('', (string) $this->options->loginUrl, $csrf, true, $isHttps),
-                'text/html',
-                ['Cache-Control' => 'no-store, no-cache, must-revalidate', 'Referrer-Policy' => 'no-referrer']
+        if ($pending['ip'] !== '' && $pending['ip'] !== $ip) {
+            LoginGuard::consumePending2fa($pendingToken, $this->db);
+            Support::deleteCookie(Support::COOKIE_PENDING_2FA, $cookiePath, $isHttps);
+            AuditLogger::log(
+                'login',
+                'warning',
+                'blocked',
+                '两步验证期间来源 IP 发生变化，会话已作废',
+                $ip,
+                '2FA-IP-MISMATCH',
+                $method,
+                '/action/' . Plugin::ACTION_PUBLIC,
+                'uid:' . $pending['uid'],
+                ['expectedIp' => $pending['ip']],
+                $cfg,
+                $this->db
             );
+            Support::emitStatusAndExit(
+                403,
+                self::render2faPage(
+                    '检测到登录网络环境发生变化，两步验证会话已作废，请重新登录。',
+                    $loginUrl,
+                    '',
+                    false,
+                    $isHttps
+                ),
+                'text/html',
+                ['Cache-Control' => 'no-store', 'Referrer-Policy' => 'no-referrer']
+            );
+
+            return;
         }
 
-        // Strict rate limit for 6-digit TOTP attempts.
+        if ($method !== 'POST') {
+            $csrf = hash_hmac('sha256', '2fa_csrf|' . $pendingToken, Support::deriveKey('2fa_form', $this->options));
+            Support::emitStatusAndExit(200, self::render2faPage('', $loginUrl, $csrf, true, $isHttps), 'text/html', [
+                'Cache-Control' => 'no-store, no-cache, must-revalidate',
+                'Referrer-Policy' => 'no-referrer'
+            ]);
+        }
+
+        // Strict rate limit for 6-digit TOTP attempts (per IP+UID and account-wide UID cap).
         $rate = RateLimiter::checkAndHit('2fa', $ip . '|' . $pending['uid'], 8, 300);
-        if (!$rate['degraded'] && !$rate['allowed']) {
+        $uidRate = RateLimiter::checkAndHit('2fa_uid', 'uid:' . $pending['uid'], 15, 300);
+        if (!$rate['degraded'] && !$rate['allowed'] || !$uidRate['degraded'] && !$uidRate['allowed']) {
+            $retryAfter = max(
+                1,
+                !$rate['degraded'] && !$rate['allowed'] ? $rate['retryAfter'] : $uidRate['retryAfter']
+            );
             Support::emitStatusAndExit(
                 429,
                 Support::renderBlockPage(
                     429,
                     '两步验证尝试过于频繁',
-                    '请等待 ' . max(1, $rate['retryAfter']) . ' 秒后再试。',
+                    '请等待 ' . $retryAfter . ' 秒后再试。',
                     '2FA-RATE'
                 ),
                 'text/html',
-                ['Retry-After' => (string) max(1, $rate['retryAfter']), 'Cache-Control' => 'no-store']
+                ['Retry-After' => (string) $retryAfter, 'Cache-Control' => 'no-store']
             );
         }
 
@@ -174,13 +233,7 @@ final class PublicAction extends Base implements ActionInterface
         if ($gotCsrf === '' || !hash_equals($expectedCsrf, $gotCsrf)) {
             Support::emitStatusAndExit(
                 403,
-                self::render2faPage(
-                    '表单安全校验失败，请重新提交。',
-                    (string) $this->options->loginUrl,
-                    $expectedCsrf,
-                    true,
-                    $isHttps
-                ),
+                self::render2faPage('表单安全校验失败，请重新提交。', $loginUrl, $expectedCsrf, true, $isHttps),
                 'text/html',
                 ['Cache-Control' => 'no-store', 'Referrer-Policy' => 'no-referrer']
             );
@@ -205,13 +258,7 @@ final class PublicAction extends Base implements ActionInterface
             );
             Support::emitStatusAndExit(
                 403,
-                self::render2faPage(
-                    $verify['message'],
-                    (string) $this->options->loginUrl,
-                    $expectedCsrf,
-                    true,
-                    $isHttps
-                ),
+                self::render2faPage($verify['message'], $loginUrl, $expectedCsrf, true, $isHttps),
                 'text/html',
                 ['Cache-Control' => 'no-store', 'Referrer-Policy' => 'no-referrer']
             );
@@ -222,13 +269,7 @@ final class PublicAction extends Base implements ActionInterface
             Support::deleteCookie(Support::COOKIE_PENDING_2FA, $cookiePath, $isHttps);
             Support::emitStatusAndExit(
                 403,
-                self::render2faPage(
-                    '验证会话已被使用，请重新登录。',
-                    (string) $this->options->loginUrl,
-                    '',
-                    false,
-                    $isHttps
-                ),
+                self::render2faPage('验证会话已被使用，请重新登录。', $loginUrl, '', false, $isHttps),
                 'text/html',
                 ['Cache-Control' => 'no-store']
             );
@@ -284,14 +325,175 @@ final class PublicAction extends Base implements ActionInterface
         $expire = $pending['remember'] ? 30 * 24 * 3600 : 0;
         $this->user->simpleLogin($pending['uid'], false, $expire);
 
-        $target = LoginGuard::isSafeRedirect(
-            $pending['referer'],
-            (string) $this->options->siteUrl,
-            (string) $this->options->adminUrl
-        )
+        $target = LoginGuard::isSafeRedirect($pending['referer'], $siteBase, $trustedAdmin)
             ? $pending['referer']
-            : (string) $this->options->adminUrl;
+            : $trustedAdmin;
         $this->response->redirect($target);
+    }
+
+    private function handleSearchVerify(): void
+    {
+        $cfg = ConfigManager::load($this->options);
+        $ip = IpResolver::resolve($cfg)['ip'];
+        $ua = isset($_SERVER['HTTP_USER_AGENT']) && is_string($_SERVER['HTTP_USER_AGENT'])
+            ? $_SERVER['HTTP_USER_AGENT']
+            : '';
+        $method = strtoupper(
+            isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD'])
+                ? $_SERVER['REQUEST_METHOD']
+                : 'GET'
+        );
+
+        $trustedSite = Support::trustedSiteUrl($this->options, $this->db);
+        $siteBase = $trustedSite !== '' ? $trustedSite : (string) $this->options->siteUrl;
+        $adminDir =
+            '/'
+            . trim(defined('__TYPECHO_ADMIN_DIR__') ? (string) constant('__TYPECHO_ADMIN_DIR__') : '/admin/', '/')
+            . '/';
+        $trustedAdmin = $trustedSite !== '' ? $trustedSite . $adminDir : (string) $this->options->adminUrl;
+        $trustedIndex = $trustedSite !== ''
+            ? $trustedSite . ((int) $this->options->rewrite === 1 ? '/' : '/index.php/')
+            : (string) $this->options->index;
+
+        if ($method !== 'POST') {
+            Support::emitRedirectAndExit($siteBase !== '' ? $siteBase : '/', 302);
+        }
+
+        $rate = RateLimiter::checkAndHit('search_verify', $ip, 20, 60);
+        if (!$rate['degraded'] && !$rate['allowed']) {
+            Support::emitStatusAndExit(
+                429,
+                Support::renderBlockPage(
+                    429,
+                    '搜索校验过于频繁',
+                    '请等待 ' . max(1, $rate['retryAfter']) . ' 秒后再试。',
+                    'SEARCH-VERIFY-RATE'
+                ),
+                'text/html',
+                SearchGuard::noindexHeaders(max(1, $rate['retryAfter']))
+            );
+        }
+
+        $rawReturnTo = isset($_POST[SearchGuard::RETURN_TO_FIELD]) && is_string($_POST[SearchGuard::RETURN_TO_FIELD])
+            ? Support::trim($_POST[SearchGuard::RETURN_TO_FIELD])
+            : '';
+        $safeTarget = LoginGuard::isSafeRedirect($rawReturnTo, $siteBase, $trustedAdmin)
+            ? $rawReturnTo
+            : ($siteBase !== '' ? $siteBase : '/');
+
+        $verifyUrl = Common::url('action/' . Plugin::ACTION_PUBLIC . '?do=search_verify', $trustedIndex);
+        $chalUrl = Common::url('action/' . Plugin::ACTION_PUBLIC . '?do=challenge&scope=search', $trustedIndex);
+
+        $passive = ChallengeService::evaluatePassive($_POST, 'search', 0, null, $this->options);
+        if (in_array('honeypot_filled', $passive['reasons'], true)) {
+            $html = SearchGuard::renderChallengePage(
+                $safeTarget,
+                '',
+                $cfg,
+                $verifyUrl,
+                $chalUrl,
+                '安全校验未通过，请刷新后重试。',
+                '',
+                $this->options
+            );
+            Support::emitStatusAndExit(403, $html, 'text/html', SearchGuard::noindexHeaders());
+        }
+
+        $mode = (string) ($cfg['searchGuardMode'] ?? 'adaptive');
+        $siteKey = Support::trim((string) ($cfg['turnstileSiteKey'] ?? ''));
+        $secretKey = Support::trim((string) ($cfg['turnstileSecretKey'] ?? ''));
+        $fallbackTok = isset($_POST[SearchGuard::FALLBACK_FIELD]) && is_string($_POST[SearchGuard::FALLBACK_FIELD])
+            ? $_POST[SearchGuard::FALLBACK_FIELD]
+            : '';
+        $hasValidFallback =
+            $fallbackTok !== '' && SearchGuard::verifyPowFallbackToken($fallbackTok, $ip, null, $this->options);
+
+        $useTurnstile = $mode === 'turnstile' && $siteKey !== '' && $secretKey !== '' && !$hasValidFallback;
+        if ($useTurnstile) {
+            $token = isset($_POST[ChallengeService::TURNSTILE_FIELD])
+            && is_string($_POST[ChallengeService::TURNSTILE_FIELD])
+                ? $_POST[ChallengeService::TURNSTILE_FIELD]
+                : '';
+            $expectedHost = strtolower((string) parse_url($siteBase, PHP_URL_HOST));
+            $tsRes = ChallengeService::verifyTurnstile($token, $secretKey, $ip, $expectedHost);
+            if ($tsRes['state'] === 'unavailable' && (string) ($cfg['turnstileFailSafe'] ?? '1') === '1') {
+                $signedFallback = SearchGuard::issuePowFallbackToken($ip, null, $this->options);
+                $html = SearchGuard::renderChallengePage(
+                    $safeTarget,
+                    '',
+                    $cfg,
+                    $verifyUrl,
+                    $chalUrl,
+                    '',
+                    $signedFallback,
+                    $this->options,
+                    'Cloudflare Turnstile 验证服务暂时不可达，已切换为本地快速安全校验。'
+                );
+                Support::emitStatusAndExit(403, $html, 'text/html', SearchGuard::noindexHeaders());
+            }
+            if ($tsRes['state'] !== 'pass') {
+                $html = SearchGuard::renderChallengePage(
+                    $safeTarget,
+                    '',
+                    $cfg,
+                    $verifyUrl,
+                    $chalUrl,
+                    $tsRes['message'],
+                    '',
+                    $this->options
+                );
+                Support::emitStatusAndExit(403, $html, 'text/html', SearchGuard::noindexHeaders());
+            }
+        } else {
+            $payload = isset($_POST[ChallengeService::POW_FIELD]) && is_string($_POST[ChallengeService::POW_FIELD])
+                ? $_POST[ChallengeService::POW_FIELD]
+                : '';
+            $powRes = ChallengeService::verifyPowPayload($payload, 'search', $this->db, null, $this->options);
+            if (!$powRes['ok']) {
+                $html = SearchGuard::renderChallengePage(
+                    $safeTarget,
+                    '',
+                    $cfg,
+                    $verifyUrl,
+                    $chalUrl,
+                    $powRes['message'],
+                    $hasValidFallback ? $fallbackTok : '',
+                    $this->options
+                );
+                Support::emitStatusAndExit(403, $html, 'text/html', SearchGuard::noindexHeaders());
+            }
+        }
+
+        $ttlSeconds = max(300, (int) ($cfg['searchPassTtlMinutes'] ?? 30) * 60);
+        $passToken = SearchGuard::issuePassToken($ip, $ua, $ttlSeconds, null, $this->options);
+        if ($passToken !== '') {
+            Support::setCookie(
+                Support::COOKIE_SEARCH_PASS,
+                $passToken,
+                time() + $ttlSeconds,
+                Support::cookiePath($this->options, $this->db),
+                true,
+                'Lax',
+                Support::isHttps(null, $cfg)
+            );
+        }
+
+        AuditLogger::log(
+            'audit',
+            'info',
+            'logged',
+            '访客通过全站搜索安全校验',
+            $ip,
+            'SEARCH-PASS',
+            'POST',
+            '/action/' . Plugin::ACTION_PUBLIC,
+            '',
+            [],
+            $cfg,
+            $this->db
+        );
+
+        Support::emitRedirectAndExit($safeTarget, 302);
     }
 
     private static function render2faPage(

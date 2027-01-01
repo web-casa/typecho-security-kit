@@ -19,12 +19,13 @@ final class Support
 {
     public const WHITESPACE = " \f\n\r\t\v\x00";
     public const PLUGIN_NAME = 'SecurityKit';
-    public const PLUGIN_VERSION = '1.1.1';
+    public const PLUGIN_VERSION = '1.1.2';
     public const PHP_GUARD_PREFIX = "<?php http_response_code(403); exit; ?>\n";
     public const COOKIE_GATE = '__sk_gate';
     public const COOKIE_PENDING_2FA = '__sk_2fa';
     public const COOKIE_TRUSTED_DEVICE = '__sk_td';
     public const COOKIE_CHALLENGE_TS = '__sk_cts';
+    public const COOKIE_SEARCH_PASS = '__sk_sp';
 
     /** @var string|null */
     private static ?string $baseDirOverride = null;
@@ -195,9 +196,14 @@ final class Support
         $noAnsi = (string) preg_replace('/\x1b\][^\x07]*(?:\x07|\x1b\\\\)|\x1b\[[0-?]*[ -\/]*[@-~]/', '', $text);
         $noCtrl = (string) preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $noAnsi);
         $clean = (string) preg_replace(
-            '/(password|passwd|secret|token|apikey|api_key|smtppass|authcode|authorization|bearer)([=:\s]+)[^\s,;}"\']+/i',
-            '$1$2[REDACTED]',
+            '/(["\']?(?:password|passwd|secret|secretkey|turnstilesecretkey|webhooksecret|token|apikey|api_key|smtppass|authcode|authorization|bearer)["\']?\s*[:=]\s*["\']?)([^"\'\s,;}]+)/i',
+            '$1[REDACTED]',
             $noCtrl
+        );
+        $clean = (string) preg_replace(
+            '/\b(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})\b/',
+            '[REDACTED]',
+            $clean
         );
 
         return self::truncateBytes($clean, 240);
@@ -718,20 +724,51 @@ final class Support
 
     private static function isOwnedOrEmptyPrivateDir(string $dir): bool
     {
-        if (self::$baseDirOverride !== null && $dir === realpath(self::$baseDirOverride)) {
+        $norm = rtrim(str_replace('\\', '/', $dir), '/');
+        $sysTmpReal = realpath(sys_get_temp_dir());
+        $sysTmp = is_string($sysTmpReal) ? rtrim(str_replace('\\', '/', $sysTmpReal), '/') : '';
+        $forbiddenSystem = [
+            '/tmp',
+            '/var',
+            '/var/tmp',
+            '/etc',
+            '/usr',
+            '/bin',
+            '/sbin',
+            '/lib',
+            '/lib64',
+            '/home',
+            '/root',
+            '/dev',
+            '/dev/shm',
+            '/run',
+            '/opt',
+            '/srv'
+        ];
+        if ($norm === '' || $sysTmp !== '' && $norm === $sysTmp || in_array($norm, $forbiddenSystem, true)) {
+            return false;
+        }
+        $baseOverrideReal = self::$baseDirOverride !== null ? realpath(self::$baseDirOverride) : false;
+        if (is_string($baseOverrideReal) && ($dir === $baseOverrideReal || dirname($dir) === $baseOverrideReal)) {
             return true;
         }
-        if (self::$persistentDirOverride !== null && $dir === realpath(self::$persistentDirOverride)) {
+        $persistentOverrideReal = self::$persistentDirOverride !== null
+            ? realpath(self::$persistentDirOverride)
+            : false;
+        if (
+            is_string($persistentOverrideReal)
+            && ($dir === $persistentOverrideReal || dirname($dir) === $persistentOverrideReal)
+        ) {
             return true;
         }
         $base = basename($dir);
         if (
-            self::startsWith($base, 'securitykit-')
-            || self::startsWith($base, 'typecho-sk-')
-            || $base === 'rl'
-            || $base === 'private'
-            || $base === 'tmp'
+            preg_match('/^securitykit-[a-f0-9]{24}$/', $base) === 1
+            || preg_match('/^typecho-sk-[A-Za-z0-9_]+-[a-f0-9]{20}$/', $base) === 1
         ) {
+            return true;
+        }
+        if ($base === 'rl' && self::isOwnedOrEmptyPrivateDir(dirname($dir))) {
             return true;
         }
         foreach (['.securitykit-dir', 'master-key.php', 'prepend-snapshot.php', 'keyring.php'] as $marker) {

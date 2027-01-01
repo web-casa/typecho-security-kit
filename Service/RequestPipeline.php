@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace TypechoPlugin\SecurityKit\Service;
 
 use Typecho\Common;
+use Typecho\Cookie;
 use Typecho\Db;
 use Typecho\Request;
 use Typecho\Response;
+use Typecho\Router;
 use Typecho\Widget\Exception as WidgetException;
 use Typecho\Widget\Response as WidgetResponse;
 use TypechoPlugin\SecurityKit\Plugin;
@@ -43,6 +45,15 @@ final class RequestPipeline
     public static function onFrontendBegin(): void
     {
         try {
+            $reqMethod = strtoupper(
+                isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD'])
+                    ? $_SERVER['REQUEST_METHOD']
+                    : 'GET'
+            );
+            $reqUri = isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI'])
+                ? $_SERVER['REQUEST_URI']
+                : '/';
+            self::consumePhysicalResetAndAudit($reqMethod, $reqUri);
             if (Support::isBypassed()) {
                 return;
             }
@@ -218,10 +229,11 @@ final class RequestPipeline
             }
 
             // 8. Full WAF inspection with exact role+CSRF field-level exemptions.
+            $searchInfo = RouteInspector::inspectSearch($request, $route);
             if (
                 !$isAllowlisted
                 && (string) ($cfg['wafMode'] ?? 'balanced') !== 'off'
-                && !RouteInspector::isFeedPath($route['pathInfo'])
+                && (!RouteInspector::isFeedPath($route['pathInfo']) || $searchInfo['isFeedSearch'])
             ) {
                 $exemptFields = self::computeAuthorizedExemptBodyFields($cfg, $route['action'], $method);
                 $hit = WafEngine::inspectRequest($cfg, $uri, $_GET, $_POST, $_COOKIE, $_SERVER, $exemptFields);
@@ -242,7 +254,10 @@ final class RequestPipeline
                         $cfg
                     );
                     if ($mode !== 'observe') {
-                        self::maybeAutoBanForWaf($ip, $hit['ruleId'], $cfg);
+                        // Do not auto-ban readers who accidentally type attack syntax into site search.
+                        if (!$searchInfo['isSearch']) {
+                            self::maybeAutoBanForWaf($ip, $hit['ruleId'], $cfg);
+                        }
                         self::emitOrThrowBlock(
                             403,
                             '请求已被安全防火墙拦截',
@@ -251,6 +266,11 @@ final class RequestPipeline
                         );
                     }
                 }
+            }
+
+            // 9. Full-site search anti-abuse & Turnstile-like gate (runs strictly before Archive LIKE SQL).
+            if ($searchInfo['isSearch'] && !$isAllowlisted) {
+                self::guardSearchRequest($cfg, $searchInfo, $ip, $ua, $method, $uri);
             }
         } catch (WidgetException $e) {
             throw $e;
@@ -263,6 +283,15 @@ final class RequestPipeline
     public static function onAdminBegin(): void
     {
         try {
+            $reqMethod = strtoupper(
+                isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD'])
+                    ? $_SERVER['REQUEST_METHOD']
+                    : 'GET'
+            );
+            $reqUri = isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI'])
+                ? $_SERVER['REQUEST_URI']
+                : '/admin/';
+            self::consumePhysicalResetAndAudit($reqMethod, $reqUri);
             $bypassReason = Support::bypassReason();
             if ($bypassReason !== '') {
                 try {
@@ -285,24 +314,6 @@ final class RequestPipeline
                 return;
             }
             ConfigManager::maybeRenewPrependSnapshot($cfg);
-
-            // Process one-time physical file 2FA reset if present.
-            $resetUser = TotpService::consumePhysicalResetIfPresent();
-            if ($resetUser !== null) {
-                AuditLogger::log(
-                    'audit',
-                    'critical',
-                    'logged',
-                    '通过服务器物理救援文件重置了 2FA：' . $resetUser,
-                    IpResolver::resolve($cfg)['ip'],
-                    'TOTP-PHYSICAL-RESET',
-                    'GET',
-                    '/admin/',
-                    $resetUser,
-                    [],
-                    $cfg
-                );
-            }
 
             // Proactively upgrade legacy v1 TOTP secrets to persistent v2 key while config.inc.php is intact.
             TotpService::migrateLegacySecrets();
@@ -384,6 +395,39 @@ final class RequestPipeline
                 );
                 Support::emitStatusAndExit(403, $html, 'text/html', ['Cache-Control' => 'no-store']);
             }
+
+            // Non-intrusive $_FILES upload pre-check for direct /admin/*.php uploads.
+            if ((string) ($cfg['uploadGuard'] ?? '1') === '1' && count($_FILES) > 0) {
+                $uploadRes = HardeningService::inspectUploadedFiles($_FILES);
+                if ($uploadRes['blocked']) {
+                    AuditLogger::log(
+                        'upload',
+                        'critical',
+                        'blocked',
+                        $uploadRes['reason'] . ' (' . $uploadRes['filename'] . ')',
+                        $ip,
+                        $uploadRes['code'],
+                        $method,
+                        $uri,
+                        '',
+                        ['file' => $uploadRes['filename']],
+                        $cfg
+                    );
+                    AlertNotifier::notifyIfEligible(
+                        'upload',
+                        '拦截到高危文件上传',
+                        '来源 IP: ' . $ip . '，文件: ' . $uploadRes['filename'] . '，原因: ' . $uploadRes['reason'],
+                        $cfg
+                    );
+                    $html = Support::renderBlockPage(
+                        403,
+                        '上传文件未通过安全检测',
+                        $uploadRes['reason'],
+                        $uploadRes['code']
+                    );
+                    Support::emitStatusAndExit(403, $html, 'text/html', ['Cache-Control' => 'no-store']);
+                }
+            }
         } catch (\Throwable $e) {
             Support::recordDegradation('admin_begin', $e->getMessage());
             error_log('[SecurityKit admin] ' . $e->getMessage());
@@ -401,6 +445,9 @@ final class RequestPipeline
         int $expire = 0
     ): void {
         try {
+            if (Support::isBypassed() || LoginGuard::hasRecordedFailureThisRequest()) {
+                return;
+            }
             $cfg = ConfigManager::load();
             if ((string) ($cfg['enabled'] ?? '1') !== '1' || (string) ($cfg['loginProtection'] ?? '1') !== '1') {
                 return;
@@ -444,7 +491,13 @@ final class RequestPipeline
         int $expire = 0
     ): void {
         try {
+            if (Support::isBypassed()) {
+                return;
+            }
             $cfg = ConfigManager::load();
+            if ((string) ($cfg['enabled'] ?? '1') !== '1') {
+                return;
+            }
             $uid = $user instanceof User && $user->hasLogin() === true ? (int) $user->uid : 0;
 
             if (
@@ -471,6 +524,15 @@ final class RequestPipeline
             }
 
             if (!$temporarily && $uid > 0 && TotpService::isEnabledForUser($uid) && self::$verified2faUid !== $uid) {
+                try {
+                    Cookie::delete('__typecho_uid');
+                    Cookie::delete('__typecho_authCode');
+                    if (PHP_SAPI !== 'cli') {
+                        Response::getInstance()->clean();
+                    }
+                } catch (\Throwable $e) {
+                    // Best-effort clear of Typecho prefixed session cookies.
+                }
                 $cookiePath = Support::cookiePath(Options::alloc());
                 $isHttps = Support::isHttps(null, $cfg);
                 Support::deleteCookie('__typecho_uid', $cookiePath, $isHttps);
@@ -525,6 +587,9 @@ final class RequestPipeline
     {
         /** @var array<string, mixed> $input */
         $input = is_array($lastResult) ? $lastResult : $comment;
+        if (Support::isBypassed()) {
+            return $input;
+        }
         $cfg = ConfigManager::load();
         if ((string) ($cfg['enabled'] ?? '1') !== '1') {
             return $input;
@@ -575,7 +640,7 @@ final class RequestPipeline
     public static function onAdminFooterEnd(): void
     {
         try {
-            if (RouteInspector::currentAdminScript() !== 'login.php') {
+            if (Support::isBypassed() || RouteInspector::currentAdminScript() !== 'login.php') {
                 return;
             }
             $cfg = ConfigManager::load();
@@ -602,11 +667,17 @@ final class RequestPipeline
     }
 
     /**
+     * Enable idempotent comment guard loader on all frontend Archive views so PJAX
+     * navigation from listing pages into article pages still attaches protection.
+     *
      * @param mixed $archive
      */
     public static function onArchiveBeforeRender($archive): void
     {
         try {
+            if (Support::isBypassed()) {
+                return;
+            }
             $cfg = ConfigManager::load();
             if (
                 (string) ($cfg['enabled'] ?? '1') !== '1'
@@ -614,7 +685,7 @@ final class RequestPipeline
             ) {
                 return;
             }
-            if (is_object($archive) && method_exists($archive, 'is') && $archive->is('single')) {
+            if (is_object($archive)) {
                 self::$needCommentAssets = true;
             }
         } catch (\Throwable $e) {
@@ -627,7 +698,7 @@ final class RequestPipeline
      */
     public static function onArchiveFooter($archive): void
     {
-        if (!self::$needCommentAssets) {
+        if (!self::$needCommentAssets || Support::isBypassed()) {
             return;
         }
         try {
@@ -650,9 +721,9 @@ final class RequestPipeline
             $markup = ChallengeService::renderFormMarkup('comment', $cfg, $chalUrl, $options);
             $jsonMarkup = Support::jsonEncode($markup);
             echo
-                '<script data-no-delay="1">(function(){var f=document.getElementById("comment-form")||document.querySelector(\'form[action*="comment"]\');if(!f)return;var btn=f.querySelector(\'button[type="submit"],input[type="submit"]\');var anchor=btn?(btn.closest("p")||btn):null;var w=document.createElement("div");w.innerHTML='
+                '<script data-no-delay="1">(function(){var markup='
                     . $jsonMarkup
-                    . ';var scripts=w.querySelectorAll("script");var nodes=[];Array.prototype.forEach.call(w.childNodes,function(n){if(n.tagName!=="SCRIPT")nodes.push(n);});nodes.forEach(function(n){if(anchor&&anchor.parentNode===f)f.insertBefore(n,anchor);else f.appendChild(n);});scripts.forEach(function(sc){var ns=document.createElement("script");ns.setAttribute("data-no-delay","1");if(sc.src){ns.src=sc.src;ns.async=true;ns.defer=true;}else{ns.textContent=sc.textContent;}document.body.appendChild(ns);});})();</script>';
+                    . ';function mountCommentGuard(){var f=document.getElementById("comment-form")||document.querySelector(\'form[action*="comment"]\');if(!f)return;if(f.getAttribute("data-sk-mounted")==="1"){if(window.__skBindPow)window.__skBindPow(f);return;}f.setAttribute("data-sk-mounted","1");var btn=f.querySelector(\'button[type="submit"],input[type="submit"]\');var anchor=btn?(btn.closest("p")||btn):null;var w=document.createElement("div");w.innerHTML=markup;var scripts=w.querySelectorAll("script");var nodes=[];Array.prototype.forEach.call(w.childNodes,function(n){if(n.tagName!=="SCRIPT")nodes.push(n);});nodes.forEach(function(n){if(anchor&&anchor.parentNode===f)f.insertBefore(n,anchor);else f.appendChild(n);});scripts.forEach(function(sc){if(sc.src){var exists=document.querySelector(\'script[src="\'+sc.src.replace(/"/g,"\\\\\"")+\'"]\');if(exists)return;var ns=document.createElement("script");ns.setAttribute("data-no-delay","1");ns.src=sc.src;ns.async=true;ns.defer=true;document.body.appendChild(ns);}else{var is=document.createElement("script");is.setAttribute("data-no-delay","1");is.textContent=sc.textContent;document.body.appendChild(is);}});if(window.__skBindPow)window.__skBindPow(f);if(window.turnstile&&typeof window.turnstile.render==="function"){f.querySelectorAll(".cf-turnstile").forEach(function(el){if(!el.querySelector("iframe")){try{window.turnstile.render(el);}catch(e){}}});}}window.__skMountCommentGuard=mountCommentGuard;if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mountCommentGuard);}else{mountCommentGuard();}if(!window.__skCmtPjaxBound){window.__skCmtPjaxBound=true;["pjax:complete","pjax:end","swup:contentReplaced","astro:page-load"].forEach(function(ev){document.addEventListener(ev,function(){setTimeout(mountCommentGuard,30);});});window.addEventListener("popstate",function(){setTimeout(mountCommentGuard,30);});if(window.jQuery&&typeof window.jQuery==="function"){try{window.jQuery(document).on("pjax:complete pjax:end",function(){setTimeout(mountCommentGuard,30);});}catch(e){}}if(typeof MutationObserver!=="undefined"){var timer=null;var obs=new MutationObserver(function(){if(timer)return;timer=setTimeout(function(){timer=null;mountCommentGuard();},120);});if(document.body){obs.observe(document.body,{childList:true,subtree:true});}}}})();</script>';
         } catch (\Throwable $e) {
             Support::recordDegradation('archive_footer', $e->getMessage());
         }
@@ -704,24 +775,6 @@ final class RequestPipeline
      */
     private static function handlePreAuthLogin(array $cfg, string $ip, string $method, string $uri): void
     {
-        // Allow physical one-time 2FA reset file to unblock locked-out admins at login POST time.
-        $resetUser = TotpService::consumePhysicalResetIfPresent();
-        if ($resetUser !== null) {
-            AuditLogger::log(
-                'audit',
-                'critical',
-                'logged',
-                '通过服务器物理救援文件重置了 2FA：' . $resetUser,
-                $ip,
-                'TOTP-PHYSICAL-RESET',
-                'POST',
-                $uri,
-                $resetUser,
-                [],
-                $cfg
-            );
-        }
-
         if (isset($_GET['name']) || isset($_GET['password']) || isset($_GET['remember'])) {
             self::blockWithEvent(
                 400,
@@ -1050,5 +1103,191 @@ final class RequestPipeline
     {
         $html = Support::renderBlockPage($status, $title, $message, $ruleId);
         Support::emitStatusAndExit($status, $html, 'text/html', ['Cache-Control' => 'no-store']);
+    }
+
+    private static function consumePhysicalResetAndAudit(string $method = 'GET', string $uri = '/admin/'): void
+    {
+        try {
+            $resetUser = TotpService::consumePhysicalResetIfPresent();
+            if ($resetUser !== null) {
+                $cfg = ConfigManager::load();
+                AuditLogger::log(
+                    'audit',
+                    'critical',
+                    'logged',
+                    '通过服务器物理救援文件重置了 2FA：' . $resetUser,
+                    IpResolver::resolve($cfg)['ip'],
+                    'TOTP-PHYSICAL-RESET',
+                    $method,
+                    $uri,
+                    $resetUser,
+                    [],
+                    $cfg
+                );
+            }
+        } catch (\Throwable $e) {
+            Support::recordDegradation('totp_reset', $e->getMessage());
+        }
+    }
+
+    /**
+     * Guards full-site search entry points before Widget\Archive executes unindexed LIKE scans.
+     *
+     * @param array<string, mixed> $cfg
+     * @param array{isSearch: bool, isFeedSearch: bool, source: string, keywords: string} $searchInfo
+     */
+    private static function guardSearchRequest(
+        array $cfg,
+        array $searchInfo,
+        string $ip,
+        string $ua,
+        string $method,
+        string $uri
+    ): void {
+        try {
+            $user = User::alloc();
+            if ($user->hasLogin() === true) {
+                return;
+            }
+        } catch (\Throwable $e) {
+            // Continue guarding as anonymous when User cannot initialize.
+        }
+
+        $kwCheck = SearchGuard::validateKeywords($searchInfo['keywords'], $cfg);
+        if (!$kwCheck['ok']) {
+            AuditLogger::log(
+                'waf',
+                'info',
+                'blocked',
+                $kwCheck['message'],
+                $ip,
+                'SEARCH-KW-' . strtoupper($kwCheck['code']),
+                $method,
+                $uri,
+                '',
+                [],
+                $cfg
+            );
+            $html = Support::renderBlockPage(400, '搜索关键词无效', $kwCheck['message'], 'SEARCH-KEYWORD');
+            Support::emitStatusAndExit(400, $html, 'text/html', SearchGuard::noindexHeaders());
+        }
+
+        $options = Options::alloc();
+        $trustedSite = Support::trustedSiteUrl($options);
+        $siteBase = $trustedSite !== '' ? $trustedSite : (string) $options->siteUrl;
+        $trustedIndex = $trustedSite !== ''
+            ? $trustedSite . ((int) $options->rewrite === 1 ? '/' : '/index.php/')
+            : (string) $options->index;
+
+        $execLimit = max(2, (int) ($cfg['searchRateLimit'] ?? 15));
+        $execWindow = max(10, (int) ($cfg['searchRateWindow'] ?? 60));
+
+        // Canonicalize ?s= / POST s= directly to /search/<kw>/ to avoid form resubmission and double quota hits.
+        if ($searchInfo['source'] === 'param_s') {
+            $entryRate = RateLimiter::checkAndHit('search_entry', $ip, max(30, $execLimit * 2), $execWindow);
+            if (!$entryRate['degraded'] && !$entryRate['allowed']) {
+                $wait = max(1, $entryRate['retryAfter']);
+                $html = Support::renderBlockPage(
+                    429,
+                    '搜索请求过于频繁',
+                    '请等待 ' . $wait . ' 秒后再试。',
+                    'SEARCH-RATE'
+                );
+                Support::emitStatusAndExit(429, $html, 'text/html', SearchGuard::noindexHeaders($wait));
+            }
+            $filtered = Common::filterSearchQuery($searchInfo['keywords']);
+            if ($filtered === '') {
+                return;
+            }
+            if (is_array(Router::get('search'))) {
+                $canonicalUrl = Router::url('search', ['keywords' => urlencode($filtered)], $trustedIndex);
+                if (PHP_SAPI !== 'cli' && !headers_sent()) {
+                    Support::emitRedirectAndExit($canonicalUrl, 302);
+                }
+
+                return;
+            }
+        }
+
+        $mode = (string) ($cfg['searchGuardMode'] ?? 'adaptive');
+        if ($mode !== 'off') {
+            $hasPass = SearchGuard::hasValidPassCookie($_COOKIE, $ip, $ua, null, $options);
+            if (!$hasPass) {
+                $requireChallenge = $mode === 'pow' || $mode === 'turnstile';
+                if ($mode === 'adaptive') {
+                    $freeIpLimit = max(1, (int) ($cfg['searchAdaptiveFreeLimit'] ?? 3));
+                    $freeAllLimit = max(3, (int) ($cfg['searchAdaptiveGlobalLimit'] ?? 20));
+                    $ipFree = RateLimiter::checkAndHit('search_free_ip', $ip, $freeIpLimit, 60);
+                    if (!$ipFree['degraded'] && !$ipFree['allowed']) {
+                        $requireChallenge = true;
+                    } else {
+                        // Only consume the global free bucket when this IP is still within its own free quota.
+                        $allFree = RateLimiter::checkAndHit('search_free_all', 'global', $freeAllLimit, 60);
+                        if (!$allFree['degraded'] && !$allFree['allowed']) {
+                            $requireChallenge = true;
+                        }
+                    }
+                }
+                if ($requireChallenge) {
+                    $safePath = $uri !== '' && $uri[0] === '/' && (!isset($uri[1]) || $uri[1] !== '/') ? $uri : '/';
+                    $returnTo = $siteBase !== '' ? rtrim($siteBase, '/') . $safePath : $safePath;
+                    $verifyUrl = Common::url('action/' . Plugin::ACTION_PUBLIC . '?do=search_verify', $trustedIndex);
+                    $chalUrl = Common::url(
+                        'action/' . Plugin::ACTION_PUBLIC . '?do=challenge&scope=search',
+                        $trustedIndex
+                    );
+                    AuditLogger::log(
+                        'waf',
+                        'info',
+                        'challenged',
+                        '全站搜索触发前置人机校验（模式：' . $mode . '）',
+                        $ip,
+                        'SEARCH-CHALLENGE',
+                        $method,
+                        $uri,
+                        '',
+                        ['keywords' => Support::truncateBytes($searchInfo['keywords'], 48)],
+                        $cfg
+                    );
+                    $html = SearchGuard::renderChallengePage(
+                        $returnTo,
+                        $searchInfo['keywords'],
+                        $cfg,
+                        $verifyUrl,
+                        $chalUrl,
+                        '',
+                        '',
+                        $options
+                    );
+                    Support::emitStatusAndExit(403, $html, 'text/html', SearchGuard::noindexHeaders());
+                }
+            }
+        }
+
+        // Enforce execution rate limit even for pass holders / adaptive free quota.
+        $execRate = RateLimiter::checkAndHit('search_exec', $ip, $execLimit, $execWindow);
+        if (!$execRate['degraded'] && !$execRate['allowed']) {
+            $wait = max(1, $execRate['retryAfter']);
+            AuditLogger::log(
+                'waf',
+                'warning',
+                'blocked',
+                '全站搜索执行速率超限 (Retry-After: ' . $wait . 's)',
+                $ip,
+                'SEARCH-RATE',
+                $method,
+                $uri,
+                '',
+                [],
+                $cfg
+            );
+            $html = Support::renderBlockPage(
+                429,
+                '搜索请求过于频繁',
+                '当前来源搜索频率过高，请在 ' . $wait . ' 秒后重试。',
+                'SEARCH-RATE'
+            );
+            Support::emitStatusAndExit(429, $html, 'text/html', SearchGuard::noindexHeaders($wait));
+        }
     }
 }

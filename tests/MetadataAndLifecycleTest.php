@@ -17,7 +17,7 @@ final class MetadataAndLifecycleTest extends TypechoSqliteTestCase
         $pluginFile = dirname(__DIR__) . '/Plugin.php';
         $info = TypechoPlugin::parseInfo($pluginFile);
 
-        $this->assertSame('1.1.1', $info['version']);
+        $this->assertSame('1.1.2', $info['version']);
         $this->assertSame('web.casa', $info['author']);
         $this->assertSame('https://web.casa/typecho', $info['homepage']);
         $this->assertTrue((bool) $info['activate']);

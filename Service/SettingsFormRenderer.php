@@ -46,7 +46,13 @@ final class SettingsFormRenderer
         $options = Options::alloc();
         $user = User::alloc();
         $hasTotp = $user->hasLogin() === true && TotpService::isEnabledForUser((int) $user->uid);
-        $panelUrl = Common::url('extending.php?panel=' . rawurlencode(Plugin::PANEL_PATH), (string) $options->adminUrl);
+        $trustedSite = Support::trustedSiteUrl($options);
+        $adminDir =
+            '/'
+            . trim(defined('__TYPECHO_ADMIN_DIR__') ? (string) constant('__TYPECHO_ADMIN_DIR__') : '/admin/', '/')
+            . '/';
+        $adminBase = $trustedSite !== '' ? $trustedSite . $adminDir : (string) $options->adminUrl;
+        $panelUrl = Common::url('extending.php?panel=' . rawurlencode(Plugin::PANEL_PATH), $adminBase);
         $diagUrl = $panelUrl . '&tab=diagnostics';
         $testAlertUrl = $security->getIndex('/action/' . Plugin::ACTION_ADMIN . '?do=test_alert');
         $prependEnableUrl = $security->getIndex('/action/' . Plugin::ACTION_ADMIN . '?do=prepend_enable');
@@ -59,6 +65,7 @@ final class SettingsFormRenderer
         $form->addItem(self::buildStyleAndScript($uiMode));
         $form->addItem(self::buildTopDashboardBanner(
             $ipInfo,
+            $adminBase,
             $panelUrl,
             $diagUrl,
             $advCount,
@@ -163,6 +170,24 @@ final class SettingsFormRenderer
                 self::fieldIntro(
                     '默认不弹验证码，边缘可疑评论转入 Typecho 原生待审队列；已兼容 SpeedKit 7 天页面缓存。',
                     '若遭高频机器灌水，推荐切换「开源 ALTCHA / PoW」，免 Key 且国内海外秒开。'
+                )
+            )
+        );
+
+        $form->addInput(
+            new Select(
+                'searchGuardMode',
+                [
+                    'adaptive' => _t('智能自适应（推荐：低频直通，高频/并发突增先校验）'),
+                    'pow' => _t('开源 ALTCHA / PoW（首次搜索无感自动校验）'),
+                    'turnstile' => _t('Cloudflare Turnstile（需在高级模式配置 Key）'),
+                    'off' => _t('关闭全站搜索验证门禁')
+                ],
+                (string) $cfg['searchGuardMode'],
+                _t('全站搜索防暴力验证'),
+                self::fieldIntro(
+                    '在进入数据库 LIKE 全表扫描前拦截恶意刷搜索；验证通过后 30 分钟内免重复校验。',
+                    '默认「智能自适应」兼顾普通访客体验与小主机数据库性能；搜索命中 WAF 不再自动封禁读者 IP。'
                 )
             )
         );
@@ -457,8 +482,8 @@ final class SettingsFormRenderer
 
         $form->addItem(self::sectionBanner(
             'advanced',
-            '四、Cloudflare Turnstile 与评论风险策略',
-            '仅在登录或评论模式选择 Turnstile 时才加载 Cloudflare 验证脚本；密钥缺失或无效令牌永远不会放行。'
+            '四、Cloudflare Turnstile、评论与全站搜索策略',
+            '仅在登录、评论或全站搜索模式选择 Turnstile 时才加载 Cloudflare 验证脚本；密钥缺失或无效令牌永远不会放行。'
         ));
 
         $form->addInput(self::markAdv(
@@ -485,6 +510,84 @@ final class SettingsFormRenderer
                 ['moderate' => _t('边缘可疑评论转 waiting 待审（推荐）'), 'reject' => _t('高风险直接拒收')],
                 (string) $cfg['commentActionOnRisk'],
                 _t('评论风险处置策略')
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchAdaptiveFreeLimit',
+                null,
+                (string) $cfg['searchAdaptiveFreeLimit'],
+                _t('搜索自适应免检次数（单 IP / 60 秒）'),
+                self::fieldIntro(
+                    '仅在「智能自适应」模式下生效，超出后自动弹出类 Turnstile 无感校验。',
+                    '范围 1 ~ 60，默认 3。'
+                )
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchAdaptiveGlobalLimit',
+                null,
+                (string) $cfg['searchAdaptiveGlobalLimit'],
+                _t('搜索自适应全站免检上限（60 秒）'),
+                self::fieldIntro('防止分布式代理池分散绕过单 IP 阈值。', '范围 3 ~ 500，默认 20。')
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchPassTtlMinutes',
+                null,
+                (string) $cfg['searchPassTtlMinutes'],
+                _t('搜索通行证有效期（分钟）'),
+                self::fieldIntro(
+                    '验证通过后签发 HttpOnly HMAC Cookie（绑定 IP 与 UA），有效期内翻页和换词免重复弹窗。',
+                    '范围 5 ~ 1440，默认 30。'
+                )
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchRateLimit',
+                null,
+                (string) $cfg['searchRateLimit'],
+                _t('搜索执行速率上限（次 / 窗口）'),
+                self::fieldIntro('持证访客同样受此速率限制保护，防止已解题脚本暴力扫库。', '范围 2 ~ 300，默认 15。')
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchRateWindow',
+                null,
+                (string) $cfg['searchRateWindow'],
+                _t('搜索限流窗口（秒）'),
+                self::fieldIntro('与上方「搜索执行速率上限」配合使用。', '范围 10 ~ 3600，默认 60。')
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchMaxKeywordChars',
+                null,
+                (string) $cfg['searchMaxKeywordChars'],
+                _t('搜索关键词最大字符数'),
+                self::fieldIntro('拦截超长恶意关键词探测。', '范围 8 ~ 200，默认 64。')
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchMaxTerms',
+                null,
+                (string) $cfg['searchMaxTerms'],
+                _t('搜索最大分词段数'),
+                self::fieldIntro('防止大量空格或通配符拼接 LIKE %a%b%c% 拖垮数据库 CPU。', '范围 2 ~ 20，默认 8。')
+            )
+        ));
+        $form->addInput(self::markAdv(
+            new Text(
+                'searchPowMaxNumber',
+                null,
+                (string) $cfg['searchPowMaxNumber'],
+                _t('搜索 PoW 难度上限 (maxnumber)'),
+                self::fieldIntro('默认 25000，常规设备约 0.3~0.8 秒自动通过。', '范围 5000 ~ 500000。')
             )
         ));
 
@@ -653,6 +756,7 @@ final class SettingsFormRenderer
      */
     private static function buildTopDashboardBanner(
         array $ipInfo,
+        string $adminBase,
         string $panelUrl,
         string $diagUrl,
         int $advCount,
@@ -699,7 +803,7 @@ final class SettingsFormRenderer
             if (Support::isPluginActive($plug)) {
                 $siblingTabs .=
                     '<li><a href="'
-                    . Support::escUrl('extending.php?panel=' . rawurlencode($path))
+                    . Support::escUrl(Common::url('extending.php?panel=' . rawurlencode($path), $adminBase))
                     . '">'
                     . Support::escHtml($label)
                     . '</a></li>';
@@ -715,7 +819,7 @@ final class SettingsFormRenderer
             . Support::escUrl($diagUrl)
             . '">运行诊断</a></li>'
             . '<li class="current"><a href="'
-            . Support::escUrl('options-plugin.php?config=SecurityKit')
+            . Support::escUrl(Common::url('options-plugin.php?config=SecurityKit', $adminBase))
             . '">插件设置</a></li>'
             . $siblingTabs
             . '</ul>';

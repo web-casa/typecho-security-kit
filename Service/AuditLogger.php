@@ -222,6 +222,14 @@ final class AuditLogger
             }
         }
 
+        if (
+            isset($clean['snippet'], $context['target'])
+            && is_string($context['target'])
+            && WafEngine::isSensitiveTarget($context['target'])
+        ) {
+            $clean['snippet'] = '[REDACTED]';
+        }
+
         return $clean;
     }
 }

@@ -33,7 +33,7 @@ if (!defined('__TYPECHO_ROOT_DIR__')) {
  *
  * @package SecurityKit
  * @author web.casa
- * @version 1.1.1
+ * @version 1.1.2
  * @since 1.2.1
  * @link https://web.casa/typecho
  */
@@ -87,7 +87,7 @@ class Plugin implements PluginInterface
         $cfg = ConfigManager::load();
         IpListService::invalidateAndSync($cfg);
 
-        return _t('Typecho安全卫士 v1.1.1 已启用，请前往「控制台 → 安全中心」查看健康评分与运行诊断。');
+        return _t('Typecho安全卫士 v1.1.2 已启用，请前往「控制台 → 安全中心」查看健康评分与运行诊断。');
     }
 
     public static function deactivate(): void
@@ -285,6 +285,9 @@ class Plugin implements PluginInterface
     {
         /** @var array<string, mixed> $input */
         $input = is_array($lastResult) ? $lastResult : $trackback;
+        if (Support::isBypassed()) {
+            return $input;
+        }
         $cfg = ConfigManager::load();
         if ((string) ($cfg['enabled'] ?? '1') !== '1') {
             return $input;

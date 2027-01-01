@@ -2,6 +2,29 @@
 
 本项目遵循语义化版本规范，兼容 PHP `7.4 ~ 8.6` 与 Typecho `v1.2.1` / `v1.3.0` / `master` (`1.3.1-rc`)。
 
+## v1.1.2 (2027-01-01)
+
+### 全站搜索防刷与访客零误伤体验
+- **全站搜索前置人机校验门禁 (`SearchGuard`)**：在 `Widget\Archive` 执行 `LIKE '%...%'` 全表扫描之前拦截 `?s=` / `POST s=`、`/search/...` 与 `/feed(/rss|/atom)?/search/...` 全部搜索入口（默认主题 `POST s=` 自动 `302` 规范化至 `/search/<kw>/` 避免重复扣减额度与重新提交弹窗）。
+  - 支持四档模式：**`adaptive`（默认，单 IP 3 次/60s + 全站 20 次/60s 免费额度后自动弹出类 Turnstile 无感 SHA-256 PoW 校验卡片）**、`pow`、`turnstile`（Cloudflare 不可达且开启容灾时签发服务端 HMAC 回退令牌无缝切换本地 PoW）及 `off`，并在简单模式直接提供切换。
+  - 通过后签发 IP+UA 绑定的 `HttpOnly` 通行证 Cookie（`__sk_sp`，默认 30 分钟）；通行证持有者仍受 `searchRateLimit`（默认 15 次/60s）与关键词炸弹校验（长度、空字节、分词数及 `%` 通配符上限）约束。
+  - 校验页与限流页统一输出 `Cache-Control: no-store` 与 `X-Robots-Tag: noindex, nofollow, noarchive`。
+- **搜索 WAF 命中免 `autoBan` 连坐 & 补齐 `/feed/search/` 覆盖**：全站搜索触发 WAF 规则时仅单次阻断 `403` 并记录日志，不再累计触发自动封禁；补齐 `/feed/search/...`（含编码斜杠）的 WAF 检测。
+- **`RouteInspector` 路由优先级消歧**：修复编译后的 Typecho `feedback` 路由正则（`[permalink:string]/[type:alpha]`）误吞 `/search/<alpha>/`、`/category/<slug>/` 等前台双段路径的问题，并仅对 `comment|trackback|pingback` 归类为 `feedback`。
+- **PJAX / 无刷新主题评论防护自动重挂载**：前台所有 `Archive` 页面输出带 `data-no-delay="1"` 的幂等挂载器（`data-sk-mounted="1"`），监听 `DOMContentLoaded`、`pjax:complete`、`pjax:end`、`swup:contentReplaced`、`astro:page-load`、`popstate`、`jQuery` PJAX 事件与 `MutationObserver`，并通过 `HTMLFormElement.prototype.submit.call(form)` 规避主题表单 `name="submit"` DOM 冲突。
+- **控制台移动端修复**：修复安全中心控制台在 `390×844` 窄屏视口下的 `+38px` 横向溢出（四视口 5 个标签页全零溢出）。
+
+### 独立代码审查安全加固闭环（`pi-review` `deepseek-v4.1-flash`）
+- **紧急旁路与暂停状态防自锁**：`onUserLoginSucceed()` / `onUserLoginFail()` / `onCommentFilter()` / `onTrackbackFilter()` / `onAdminFooterEnd()` / `onArchive*()` 统一识别紧急旁路与暂停状态（`enabled=0`），并将 `.securitykit-reset-2fa` 物理救援文件消费提前至 `onFrontendBegin()` / `onAdminBegin()` 最顶部。
+- **WAF 滑动重叠窗口防填充绕过与超限拦截 (`PROTO-001`)**：将单窗口扫描上限提升至 `64 KB`（`64 KB ~ 1 MB` 按 `1 KB` 重叠窗口全量扫描，粉碎 16 KB 前导填充绕过），超过 `1 MB` 单字段、`256` 字段或 `6` 层嵌套时触发 `PROTO-001` 拦截。
+- **敏感参数审计脱敏**：`WafEngine::isSensitiveTarget()` 与 `AuditLogger::redactContext()` 双重拦截 `password` / `passwd` / `secret` / `token` / `totp` 等敏感字段的 WAF 命中片段，强制写入 `[REDACTED]`。
+- **2FA 会话纵深加固**：`PublicAction::handleTwoFactor()` 强校验待验证令牌来源 IP 绑定（`2FA-IP-MISMATCH`），并叠加账号级全局 `uid` 频控；`onUserLoginSucceed()` 拒绝分支优先调用 `Typecho\Cookie::delete()` 清理带前缀的真实会话缓冲 Cookie。
+- **后台纵深与可靠性细节**：`onAdminBegin()` 接入非接管式上传安全预检；修复设置页顶部导航相对链接被 `escUrl()` 误转为 `href="#"`；`LoginGuard::hasValidGateCookie()` 空密钥改为 Fail-Closed；单次登录失败跨双钩子去重审计日志；`AdminAction` / `PublicAction` 重定向统一基于 `Support::trustedSiteUrl()`；`Support::redactSecretText()` 兼容 JSON 引号格式与常见 API Key 前缀；`Support::isOwnedOrEmptyPrivateDir()` 与 `ConfigManager::validate()` 拒绝系统共享目录（如 `/tmp`）及非插件精确命名的非空目录。
+
+### 已验证
+- 本地 5 层 QA（Mago / PHPStan Level 8 / PHPantom / PHPCompatibility `7.4–8.6` / PHPUnit `50 tests, 655 assertions` × `v1.2.1` / `v1.3.0` / `master` / `audit_typecho_plugin.py` 0 error 0 warning）与 `tqa static` 全项 PASS。
+- 真实 Typecho `v1.3.0` + Playwright E2E（四视口 5 个控制台标签页零横向溢出、自适应搜索前 3 次 `200` → 第 4 次 `403` 自动解算跳回结果页并签发 `__sk_sp` Cookie → 第 5 次 `200` 免验证，零报错）。
+
 ## v1.1.1 (2027-01-01)
 
 ### 可靠性与两步验证持久化

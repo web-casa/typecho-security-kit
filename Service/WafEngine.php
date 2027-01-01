@@ -16,8 +16,10 @@ if (!defined('__TYPECHO_ROOT_DIR__') && !defined('__SECURITYKIT_PREPEND__')) {
 final class WafEngine
 {
     private const MAX_RECURSION_DEPTH = 6;
-    private const MAX_SCANNED_FIELDS = 200;
-    private const MAX_FIELD_BYTES = 16384;
+    private const MAX_SCANNED_FIELDS = 256;
+    private const MAX_FIELD_BYTES = 65536;
+    private const WINDOW_OVERLAP_BYTES = 1024;
+    private const MAX_TOTAL_FIELD_BYTES = 1048576;
 
     /**
      * @return array<int, array{id: string, family: string, severity: string, mode: string, targets: array<int, string>, pattern: string, label: string}>
@@ -25,6 +27,15 @@ final class WafEngine
     public static function rules(): array
     {
         return [
+            [
+                'id' => 'PROTO-001',
+                'family' => 'probe',
+                'severity' => 'warning',
+                'mode' => 'balanced',
+                'targets' => ['proto'],
+                'pattern' => '#\A__SK_PROTO_LIMIT__\z#',
+                'label' => '请求参数体积、字段数量或嵌套深度异常超限'
+            ],
             // Probe rules (safe to run even before CMS auth context)
             [
                 'id' => 'PROBE-001',
@@ -318,6 +329,8 @@ final class WafEngine
         }
 
         $fieldCount = 0;
+        $limitExceeded = false;
+        $limitTarget = '';
 
         // 1. URI
         $hit = self::matchValueAgainstRules('uri', $decodedUri, $activeRules);
@@ -327,7 +340,7 @@ final class WafEngine
 
         // 2. Query parameters
         $queryFlat = [];
-        self::flattenInput('query', $query, $queryFlat, 0, $fieldCount, []);
+        self::flattenInput('query', $query, $queryFlat, 0, $fieldCount, [], $limitExceeded, $limitTarget);
         foreach ($queryFlat as $item) {
             $hit = self::matchValueAgainstRules($item['label'], $item['value'], $activeRules, 'query');
             if ($hit !== null) {
@@ -337,7 +350,7 @@ final class WafEngine
 
         // 3. Body parameters (with exact top-level key exemption for authorized editors)
         $bodyFlat = [];
-        self::flattenInput('body', $body, $bodyFlat, 0, $fieldCount, $exemptBodyFields);
+        self::flattenInput('body', $body, $bodyFlat, 0, $fieldCount, $exemptBodyFields, $limitExceeded, $limitTarget);
         foreach ($bodyFlat as $item) {
             $hit = self::matchValueAgainstRules($item['label'], $item['value'], $activeRules, 'body');
             if ($hit !== null) {
@@ -347,7 +360,7 @@ final class WafEngine
 
         // 4. Cookies (never log cookie value snippet)
         $cookieFlat = [];
-        self::flattenInput('cookie', $cookies, $cookieFlat, 0, $fieldCount, []);
+        self::flattenInput('cookie', $cookies, $cookieFlat, 0, $fieldCount, [], $limitExceeded, $limitTarget);
         foreach ($cookieFlat as $item) {
             $hit = self::matchValueAgainstRules($item['label'], $item['value'], $activeRules, 'cookie');
             if ($hit !== null) {
@@ -370,6 +383,20 @@ final class WafEngine
             );
             if ($hit !== null) {
                 return $hit;
+            }
+        }
+
+        if ($limitExceeded) {
+            $protoHit = self::matchValueAgainstRules(
+                $limitTarget !== '' ? $limitTarget : 'request',
+                '__SK_PROTO_LIMIT__',
+                $activeRules,
+                'proto'
+            );
+            if ($protoHit !== null) {
+                $protoHit['snippet'] = '[oversized or excessive parameters]';
+
+                return $protoHit;
             }
         }
 
@@ -418,6 +445,26 @@ final class WafEngine
         return false;
     }
 
+    public static function isSensitiveTarget(string $targetLabel): bool
+    {
+        $segments = preg_split('/[.:\/\[\]]+/', $targetLabel, -1, PREG_SPLIT_NO_EMPTY);
+        if (!is_array($segments)) {
+            return false;
+        }
+        foreach ($segments as $seg) {
+            if (
+                preg_match(
+                    '/(?:^|[_-])(?:password|passwd|pass|pwd|secret|secretkey|token|auth|authcode|authorization|totp|recovery|apikey|cookie|session|cvv)(?:$|[_-])|(?:password|passwd|secret|token|apikey|smtppass|authcode|totp)/i',
+                    $seg
+                ) === 1
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
      * @param array<int, array{id: string, family: string, severity: string, mode: string, targets: array<int, string>, pattern: string, label: string}> $rules
      * @return array{ruleId: string, family: string, severity: string, label: string, target: string, snippet: string}|null
@@ -443,7 +490,7 @@ final class WafEngine
                     'severity' => $rule['severity'],
                     'label' => $rule['label'],
                     'target' => Support::truncateBytes($targetLabel, 64),
-                    'snippet' => self::safeSnippet($value)
+                    'snippet' => self::isSensitiveTarget($targetLabel) ? '[REDACTED]' : self::safeSnippet($value)
                 ];
             }
         }
@@ -462,26 +509,65 @@ final class WafEngine
         array &$out,
         int $depth,
         int &$fieldCount,
-        array $exemptTopKeys
+        array $exemptTopKeys,
+        bool &$limitExceeded,
+        string &$limitTarget
     ): void {
         if ($depth > self::MAX_RECURSION_DEPTH || $fieldCount >= self::MAX_SCANNED_FIELDS) {
+            if (!$limitExceeded) {
+                $limitExceeded = true;
+                $limitTarget = $prefix;
+            }
+
             return;
         }
         foreach ($input as $k => $v) {
-            if ($fieldCount >= self::MAX_SCANNED_FIELDS) {
-                return;
-            }
             $keyStr = (string) $k;
             if ($depth === 0 && in_array($keyStr, $exemptTopKeys, true)) {
                 continue;
             }
             $label = $prefix . '.' . $keyStr;
+            if ($fieldCount >= self::MAX_SCANNED_FIELDS) {
+                if (!$limitExceeded) {
+                    $limitExceeded = true;
+                    $limitTarget = $label;
+                }
+
+                return;
+            }
             if (is_array($v)) {
-                self::flattenInput($label, $v, $out, $depth + 1, $fieldCount, []);
+                self::flattenInput($label, $v, $out, $depth + 1, $fieldCount, [], $limitExceeded, $limitTarget);
             } elseif (is_scalar($v)) {
                 $fieldCount++;
-                $strVal = Support::truncateBytes(self::normalizeValue((string) $v), self::MAX_FIELD_BYTES);
-                $out[] = ['label' => $label, 'value' => $strVal];
+                $norm = self::normalizeValue((string) $v);
+                $len = strlen($norm);
+                if ($len <= self::MAX_FIELD_BYTES) {
+                    $out[] = ['label' => $label, 'value' => $norm];
+                } elseif ($len <= self::MAX_TOTAL_FIELD_BYTES) {
+                    $stride = self::MAX_FIELD_BYTES - self::WINDOW_OVERLAP_BYTES;
+                    for ($offset = 0; $offset < $len; $offset += $stride) {
+                        $chunk = substr($norm, $offset, self::MAX_FIELD_BYTES);
+                        if (is_string($chunk)) {
+                            $out[] = ['label' => $label, 'value' => $chunk];
+                        }
+                        if (($offset + self::MAX_FIELD_BYTES) >= $len) {
+                            break;
+                        }
+                    }
+                } else {
+                    if (!$limitExceeded) {
+                        $limitExceeded = true;
+                        $limitTarget = $label;
+                    }
+                    $head = substr($norm, 0, self::MAX_FIELD_BYTES);
+                    $tail = substr($norm, -self::MAX_FIELD_BYTES);
+                    if (is_string($head)) {
+                        $out[] = ['label' => $label, 'value' => $head];
+                    }
+                    if (is_string($tail)) {
+                        $out[] = ['label' => $label, 'value' => $tail];
+                    }
+                }
             }
         }
     }
