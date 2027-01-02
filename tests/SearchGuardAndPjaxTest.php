@@ -218,7 +218,8 @@ final class SearchGuardAndPjaxTest extends TypechoSqliteTestCase
         $cfg['searchRateWindow'] = '60';
         ConfigManager::save($cfg, $this->db);
 
-        $coreRoot = dirname(__DIR__) . '/.cache/typecho-cores/v1.3.0';
+        $coreRef = getenv('TYPECHO_CORE_REF') ?: 'v1.3.0';
+        $coreRoot = getenv('TYPECHO_ROOT') ?: dirname(__DIR__) . '/.cache/typecho-cores/' . $coreRef;
         $pluginRoot = dirname(__DIR__);
         $router = $this->createHttpRouterScript($coreRoot, $pluginRoot);
 
@@ -503,7 +504,8 @@ final class SearchGuardAndPjaxTest extends TypechoSqliteTestCase
         );
         $cfg['trustedProxies'] = '127.0.0.1';
         ConfigManager::save($cfg, $this->db);
-        $coreRoot = dirname(__DIR__) . '/.cache/typecho-cores/v1.3.0';
+        $coreRef = getenv('TYPECHO_CORE_REF') ?: 'v1.3.0';
+        $coreRoot = getenv('TYPECHO_ROOT') ?: dirname(__DIR__) . '/.cache/typecho-cores/' . $coreRef;
         $pluginRoot = dirname(__DIR__);
         $router = $this->createHttpRouterScript($coreRoot, $pluginRoot, true);
         $sock = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
